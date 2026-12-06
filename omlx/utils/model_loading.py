@@ -1124,6 +1124,14 @@ def maybe_apply_pre_load_patches(
                     minicpm5_dspark = bundled_minicpm5_path(model_name)
         except Exception as exc:
             logger.warning("MiniCPM5 DSpark apply failed: %s", exc)
+
+        # External dflash_draft_model targets skip the bundled gate above;
+        # keep the capture-convention guards active for llama + VLM loads.
+        try:
+            from ..patches import minicpm5_dspark as _m5d_compat
+            _m5d_compat.install_compat()
+        except Exception as exc:
+            logger.warning("DFlash capture compat install failed: %s", exc)
     if (
         _is_mtp_compatible(config, model_type)
         or dflash_batched
