@@ -1537,6 +1537,12 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "mimo_v2",
         "mimo_v2_flash",
         "spark2_5",
+        # Text-only llama (MiniCPM5-2B) via mlx_lm on the batched engine so
+        # DFlash/DSpark is available without VLM forcing.
+        "llama",
+        # Nanbeige (Nanbeige4.3-3B-MLX-4bit) via mlx_lm on the batched engine
+        # with the DFlash2 block drafter (DFlash2DraftModel from mlx-vlm).
+        "nanbeige",
     ),
 }
 
