@@ -1165,7 +1165,7 @@ def apply_moe_expert_offload(
             continue
         checkpoint_path = (
             _qwen35_checkpoint_prefix(store, path)
-            if kind in ("qwen3_5_moe", "qwen4_moe")
+            if kind in ("qwen3_5_moe", "qwen4_moe", "minicpm5_moe")
             else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)

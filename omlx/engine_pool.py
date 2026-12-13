@@ -4742,6 +4742,9 @@ class EnginePool:
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),
+                        context_copy=getattr(
+                            model_settings, "dflash_context_copy", False
+                        ),
                     )
 
                 loop = asyncio.get_running_loop()

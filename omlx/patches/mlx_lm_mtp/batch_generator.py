@@ -4761,7 +4761,10 @@ def _context_copy_drafts(
             return copied
     else:
         copied = copier.propose(min(room, block))
-    return copied if len(copied) == block else []
+    # The copy fills the block as (copied + anchor); an 8-row target caps
+    # narrow copies at _NARROW_COPY, so a block may be one wider than the
+    # longest narrow copy. Accept a copy that fills block-1 (anchor last).
+    return copied if len(copied) >= block - 1 else []
 
 
 def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
@@ -5220,14 +5223,28 @@ def _run_verify_cycle_chain(
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
-            rows_hidden = [c[:, : m + 1] for c in captured]
-            job = (gen_batch, state, rows_hidden, committed, prev_buf)
-            if copied:
+            if m == 0 and k > 0 and state.controller is None:
+                # D0 (full reject) in FIXED mode (no depth controller) ->
+                # take the depth-0 plain 1-token DECODE for the next cycle
+                # instead of re-drafting the rejected block. Queue the single
+                # committed emit row as drafter context (without drafting) so
+                # the re-draft after the depth-0 step is not stale. The next
+                # cycle is k==0; its own m==0/k==0 falls through to the normal
+                # re-draft below (D0->DECODE, ref 2B depth-0 escape hatch).
+                rows_hidden = [c[:, :1] for c in captured]
                 drafter.extend_context(state, rows_hidden)
-            elif draft_jobs is None:
-                drafter.draft([job])
+                state.drafts = mx.zeros((0,), dtype=mx.uint32)
+                state.draft_lps = []
+                state.draft_accept_lps = []
             else:
-                draft_jobs.append(job)
+                rows_hidden = [c[:, : m + 1] for c in captured]
+                job = (gen_batch, state, rows_hidden, committed, prev_buf)
+                if copied:
+                    drafter.extend_context(state, rows_hidden)
+                elif draft_jobs is None:
+                    drafter.draft([job])
+                else:
+                    draft_jobs.append(job)
         elif draft_jobs is None:
             copied = _context_copy_drafts(gen_batch, state, committed_ids)
             _chain_next_drafts(

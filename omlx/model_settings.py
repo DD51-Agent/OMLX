@@ -634,6 +634,9 @@ class ModelSettings:
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
     dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    # Per-model context-copy drafts (prompt lookup): replace the drafted
+    # block with a copy of a repeated context tail; the target still verifies.
+    dflash_context_copy: bool = False
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;

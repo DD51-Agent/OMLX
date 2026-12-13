@@ -283,6 +283,7 @@ def load_dflash_drafter(
     quant_group_size: int = 64,
     verify_mode: str | None = None,
     window_size: int | None = None,
+    context_copy: bool = False,
 ) -> DFlashDrafter:
     """Load a DFlash checkpoint through mlx-vlm and bind it to ``target_model``.
 
@@ -451,9 +452,10 @@ def load_dflash_drafter(
         valid_vocab_size=valid_vocab_size,
         vocabulary=vocabulary,
     )
-    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+    if context_copy or getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
-        drafter.wide_after_one_window = True
+        if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+            drafter.wide_after_one_window = True
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,
