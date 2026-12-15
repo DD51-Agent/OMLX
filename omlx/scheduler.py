@@ -84,6 +84,7 @@ from .patches.vlm_batch_kv_capacity import (
     apply_batch_kv_capacity_patch,
     take_early_kv_growth,
 )
+from .patches.kv_ladder_cache import apply_kv_ladder_cache_patch
 from .prefill.packed import (
     PackedRow,
     install_packed_prefill,
@@ -1104,6 +1105,7 @@ _original_merge_caches = _mlx_lm_generate_module._merge_caches
 _original_ppb_split = PromptProcessingBatch.split
 
 apply_batch_kv_capacity_patch()
+apply_kv_ladder_cache_patch()
 
 _REGULAR_SINGLETON_CACHE_TYPES = (
     _MLXKVCache,

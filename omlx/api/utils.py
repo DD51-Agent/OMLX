@@ -28,6 +28,9 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # <|start|>assistant to=self<|message|> blocks.
     "muse_glimmer",
     "muse_spark",
+    # Spark X2.5/2.6 chat template supports reasoning_content natively
+    # (renders history reasoning_content into 思考 blocks).
+    "spark2_5",
     # K2 requires a reasoning field for every assistant turn.
     "k2_horizon",
     # GLM-5.3's chat template renders history reasoning_content into <think> blocks.
