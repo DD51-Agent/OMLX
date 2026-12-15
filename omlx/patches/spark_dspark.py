@@ -377,6 +377,7 @@ def load_spark_dspark_drafter(
     # batch generator can feed the drafter's target-layer hidden states.
     _patch_spark2_5_capture()
     _patch_gate_output_sigmoid()
+    _patch_spark_dspark_depth_controller()
     model = load_spark_dspark_model(path).bind(target_model)
     # The drafter is loaded on the mlx-executor thread while decode runs on
     # the mlx-engine thread. MLX matmul auto-synchronizes its operands across
@@ -581,6 +582,71 @@ def dspark_anchor(model) -> bool:
         getattr(model, "markov_head", None) is not None
         and bool(getattr(model.config, "sample_from_anchor", False))
     )
+# ---------------------------------------------------------------------------
+# Spark DSpark block-level adaptive depth control. The shared dspark
+# block-width algorithm lives in ``mlx_lm_mtp.batch_generator``
+# (``_DepthController`` dspark_mode); this adapter only selects it via
+# ``DFlashDrafter.depth_controller_factory``, so no duplicate algorithm and
+# no cross-model reference.
+# ---------------------------------------------------------------------------
 
+# Marker on the DFlashDrafter class so re-apply is a no-op.
+_SPARK_DEPTH_PATCHED = "_omlx_spark_dspark_depth_patched"
 
+# DSpark keeps proposing down to this minimum block width (official default).
+def _patch_spark_dspark_depth_controller() -> bool:
+    """Route Spark DSpark (anchor) cycles to a DSpark-adaptive controller.
 
+    Patches ``DFlashDrafter.depth_controller_factory`` so an anchored Spark
+    DSpark drafter gets a DSpark-adaptive ``_DepthController`` (block-width
+    feedback, no +/-1 offset) instead of the stock score-based one. The
+    factory is invoked at generation time; the patch is installed at drafter
+    load time and is idempotent. The shared dspark block-width algorithm
+    lives in ``batch_generator`` (``_DepthController`` dspark_mode), so this
+    adapter only selects it -- no duplicated implementation, no cross-model
+    reference.
+    """
+    try:
+        from omlx.patches.mlx_lm_mtp import batch_generator as bg
+    except Exception as exc:  # pragma: no cover
+        logger.debug("batch_generator not importable: %s", exc)
+        return False
+    try:
+        from omlx.speculative.dflash.drafter import DFlashDrafter
+    except Exception as exc:  # pragma: no cover
+        logger.debug("DFlashDrafter not importable: %s", exc)
+        return False
+
+    if getattr(DFlashDrafter, _SPARK_DEPTH_PATCHED, False):
+        return True
+
+    _orig_factory = DFlashDrafter.depth_controller_factory
+
+    def _patched_factory(self, gen_batch):
+        if getattr(self, "_anchor_block", False):
+            block_total = int(self.block_size)
+
+            def _make(depth: int):
+                controller = bg._DepthController(
+                    max(1, int(depth)),
+                    dspark_mode=True,
+                    dspark_block_size=block_total,
+                )
+                logger.info(
+                    "Spark DSpark dspark_mode controller CREATED: depth=%d "
+                    "block=%d min=%d",
+                    depth, block_total, controller.dspark_min_block_size,
+                )
+                return controller
+
+            logger.info(
+                "Spark DSpark depth controller factory active (block=%d)",
+                block_total,
+            )
+            return _make
+        return _orig_factory(self, gen_batch)
+
+    DFlashDrafter.depth_controller_factory = _patched_factory
+    setattr(DFlashDrafter, _SPARK_DEPTH_PATCHED, True)
+    logger.info("Spark DSpark dspark_mode depth controller installed")
+    return True

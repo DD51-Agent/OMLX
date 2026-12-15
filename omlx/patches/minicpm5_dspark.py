@@ -1,58 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniCPM5-2B DSpark speculative decoding adaptation (llama backbone).
 
-This is the **single-file adaptation** for running a MiniCPM5-2B-DSpark
-draft model against a MiniCPM5-2B / MiniCPM5-2B-oQ4e target through the
-oMLX DFlash block-drafter path.  It keeps the upstream ``jundot/omlx``
-source files byte-identical and puts every change here.
-
-Why llama needs this module
----------------------------
-The MiniCPM5 target is a plain text-only ``llama`` model served through
-mlx-vlm's VLM engine (`model_type_override: "vlm"` in model_settings).  Its ``LanguageModel``
-does NOT expose the speculative-decoding hooks that the oMLX batch generator
-expects from a block-drafter target:
-
-  - ``capture_layer_ids`` / ``return_hidden`` / ``hidden_sink`` on the
-    backbone ``__call__``, so the drafter can consume per-layer hidden
-    states at ``target_layer_ids``;
-  - ``rollback_speculative_cache`` and ``mtp_partial_rollback``, so a
-    rejected draft can be rolled back (llama keeps only KV / RotatingKV
-    caches, so committing is a pure trim).
-
-This module monkey-patches ``mlx_vlm.models.llama.language`` in place.  It
-also extends the oMLX ``_DepthController`` with DSpark's **block-level
-adaptive feedback** (official ``_dflash_next_block_size``): DSpark keeps
-proposing down to a minimum block width instead of parking to standard
-decoding, and decides the next block width from the recent accept/draft
-lengths.  Upstream's ``_post_init_mtp`` already offers a
-``make_mtp_depth_controller`` extension point, so the DSpark controller is
-injected there without editing ``batch_generator.py``.
-
-Integration
------------
-Call :func:`apply` from a pre-load hook in ``utils/model_loading.py`` when
-a llama model carries a bundled DSpark drafter (see the sibling
-``minimax_m3_dspark.py`` / ``deepseek_v4_dspark.py`` precedents).  The
-two required upstream edits are:
-
-  - ``utils/model_loading.py``: add ``"llama"`` to
-    ``_DFLASH_BATCHED_MODEL_TYPES["vlm"]`` and merge the pre-quantized
-    per-path ``quantization_config`` into ``quantization`` (MiniCPM5 ships
-    mixed bit-width layers).
-  - ``model_discovery.py``: honor ``omlx_force_engine: "vlm"`` so the
-    text-only llama loads on the VLM engine.
-
-The module is idempotent: re-applying after a partial application or a
-later load is a no-op, mirroring the ``apply_mlx_lm_mtp_patch`` self-healing
-contract.
+Single-file adaptation: runs a MiniCPM5-2B-DSpark draft model against a
+MiniCPM5-2B target via the oMLX DFlash block-drafter path, keeping upstream
+``jundot/omlx`` sources byte-identical.  Monkey-patches
+``mlx_vlm.models.llama.language`` (capture/rollback hooks) and extends the
+``_DepthController`` with DSpark block-level adaptive feedback (official
+``_dflash_next_block_size``), injected through the existing
+``make_mtp_depth_controller`` hook.  Idempotent.
 """
 
 from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any, List, Optional, Tuple
+from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -74,21 +36,14 @@ _ATTACH_PATCHED = "_omlx_minicpm5_attach_patched"
 _POST_INIT_PATCHED = "_omlx_minicpm5_post_init_patched"
 
 # DSpark keeps proposing down to this minimum block width (official default).
-_MIN_BLOCK_SIZE = 4
+_MIN_BLOCK_SIZE = 2
 
 
 # ---------------------------------------------------------------------------
 # 1. llama LanguageModel capture + rollback hooks
 # ---------------------------------------------------------------------------
 def _patch_llama_language() -> bool:
-    """Add speculative-decoding hooks to the mlx-vlm llama ``LanguageModel``.
-
-    Monkey-patches ``LlamaModel.__call__`` and ``LanguageModel.__call__`` so
-    the backbone can expose per-layer hidden states for the drafter, and adds
-    ``rollback_speculative_cache`` / ``mtp_partial_rollback`` so a rejected
-    draft is rolled back.  Returns True when the patch is (or was already)
-    active.
-    """
+    """Add speculative hooks (capture/rollback) to mlx-vlm llama.  Idempotent."""
     try:
         import mlx_vlm.models.llama.language as lang
     except Exception as exc:  # pragma: no cover - environment without mlx-vlm
@@ -207,6 +162,21 @@ def _patch_llama_language() -> bool:
             out = self.lm_head(out)
         return LanguageModelOutput(logits=out)
 
+    def _as_accepted(accepted):
+        """Normalize an accepted count/array to an int32 mx.array."""
+        if isinstance(accepted, int):
+            return mx.array([accepted], dtype=mx.int32)
+        if not isinstance(accepted, mx.array):
+            return mx.array(accepted, dtype=mx.int32)
+        return accepted
+
+    def _trim_caches(caches, trim):
+        """Trim ``trim`` tokens from every non-null KV cache."""
+        if trim > 0:
+            for cache in caches:
+                if cache is not None and hasattr(cache, "trim"):
+                    cache.trim(trim)
+
     # --- rollback hooks (llama has no GatedDeltaNet state) ---
     def _rollback_speculative_cache(
         self,
@@ -215,17 +185,7 @@ def _patch_llama_language() -> bool:
         accepted: Any,
         block_size: int,
     ) -> int:
-        """Roll back a speculative block through the shared transaction.
-
-        qwen3_5 route: when the forward was wrapped in a
-        ``SpeculativeCacheTransaction`` (see ``_lm_call``), delegate to the
-        stock ``cache_state.rollback_speculative_cache`` exactly like
-        qwen3_5's ``LanguageModel.rollback_speculative_cache`` does.  That
-        handles partial accepts (``accepted + 1`` positions kept) and aborts
-        on reject.  A legacy/non-transaction state falls back to the simple
-        trim loop (plain llama with no transaction, e.g. the 1-token
-        post-init forward where the caller passes ``0, 1``).
-        """
+        """Roll back a speculative block (transaction path, else trim loop)."""
         try:
             from mlx_vlm.speculative.cache_state import (
                 SpeculativeCacheTransaction,
@@ -243,32 +203,16 @@ def _patch_llama_language() -> bool:
 
         # Fallback (no transaction): plain trim by block rejection.
         del gdn_states
-        if isinstance(accepted, int):
-            accepted = mx.array([accepted], dtype=mx.int32)
-        elif not isinstance(accepted, mx.array):
-            accepted = mx.array(accepted, dtype=mx.int32)
-        max_accepted = int(accepted.max().item())
-        trim = block_size - max_accepted - 1
-        if trim > 0:
-            for cache in caches:
-                if cache is not None and hasattr(cache, "trim"):
-                    cache.trim(trim)
+        max_accepted = int(_as_accepted(accepted).max().item())
+        _trim_caches(caches, block_size - max_accepted - 1)
         return max_accepted
 
     def _mtp_partial_rollback(
         self, caches, accepted, num_drafts
     ) -> bool:
         try:
-            if isinstance(accepted, int):
-                accepted = mx.array([accepted], dtype=mx.int32)
-            elif not isinstance(accepted, mx.array):
-                accepted = mx.array(accepted, dtype=mx.int32)
-            max_accepted = int(accepted.max().item())
-            trim = num_drafts - max_accepted
-            if trim > 0:
-                for cache in caches:
-                    if cache is not None and hasattr(cache, "trim"):
-                        cache.trim(trim)
+            max_accepted = int(_as_accepted(accepted).max().item())
+            _trim_caches(caches, num_drafts - max_accepted)
             return True
         except Exception:
             return False
@@ -297,172 +241,15 @@ def _resolve_attention_mask_fn() -> Any:
     return create_attention_mask_fn
 
 
-# ---------------------------------------------------------------------------
-# 2. DSpark block-level adaptive depth control
-# ---------------------------------------------------------------------------
-def dspark_initial_depth(block_total: int, min_block_size: int = _MIN_BLOCK_SIZE) -> int:
-    """DSpark's initial proposal count (official initial block 4 -> 3)."""
-    if block_total <= 1:
-        return max(0, block_total - 1)
-    return max(1, min(block_total, max(2, int(min_block_size))) - 1)
-
-
-def dspark_next_block_size(
-    block_total: int,
-    accept_lens: List[int],
-    draft_lens: List[int],
-    min_block_size: int = _MIN_BLOCK_SIZE,
-    log: Optional[logging.Logger] = None,
-) -> int:
-    """Official DSpark adaptive block width (pure port of ``_dflash_next_block_size``).
-
-    ``accept_lens`` / ``draft_lens`` are **block widths** (the official
-    convention: ``draft_lens`` records how many tokens were verified this
-    cycle, not how many were proposed).  Returns the next **block width**;
-    the controller converts to depth (``block - 1``).  Mirrors mlx-vlm
-    ``_dflash_next_block_size`` exactly: back off below 0.30 accept or
-    mean_accept < 2.0, hold at 0.50-0.85, grow at >=0.85 with >=0.75
-    full-hit rate, never below ``min_block_size``.
-    """
-    if block_total <= 1:
-        return block_total
-    recent: List[Tuple[float, int]] = [
-        (float(a), int(d))
-        for a, d in zip(accept_lens[-8:], draft_lens[-8:])
-        if int(d) > 0
-    ]
-    if not recent:
-        if min_block_size >= 2:
-            # No history: start at the configured floor (official initial).
-            return min(block_total, max(2, int(min_block_size)))
-        return block_total
-    current = min(block_total, max(2, recent[-1][1] + 1))
-    min_total = min(block_total, max(2, int(min_block_size)))
-    drafted = sum(d for _, d in recent)
-    accepted = sum(a for a, _ in recent)
-    accept_rate = accepted / max(1e-6, drafted)
-    mean_accept = accepted / len(recent)
-    if accept_rate < 0.30 or mean_accept < 2.0:
-        if current >= 8:
-            return max(min_total, min(block_total, current // 2))
-        result = max(min_total, min(block_total, current - 2))
-        if log is not None:
-            log.debug(
-                "_dspark_next_block_size shrink: recent=%s rate=%.2f current=%d "
-                "min_total=%d -> %d",
-                recent, accept_rate, current, min_total, result,
-            )
-        return result
-    if accept_rate < 0.50:
-        return max(min_total, min(block_total, current - 2))
-    full_hits = sum(1 for a, d in recent if a >= d)
-    full_hit_rate = full_hits / len(recent)
-    if accept_rate >= 0.85 and full_hit_rate >= 0.75:
-        return min(block_total, current + 2)
-    return min(block_total, current)
-
-
-def _patch_depth_controller() -> bool:
-    """Extend ``_DepthController`` in ``omlx.patches.mlx_lm_mtp.batch_generator``.
-
-    Adds DSpark block-level adaptive control as an opt-in mode.  The base
-    class stays untouched for the score-based controller; the DSpark branch
-    is activated by ``dspark_mode=True`` and injected through the existing
-    ``make_mtp_depth_controller`` extension point.
-    """
-    try:
-        from omlx.patches.mlx_lm_mtp import batch_generator as bg
-    except Exception as exc:  # pragma: no cover
-        logger.debug("batch_generator not importable: %s", exc)
-        return False
-
-    DepthController = bg._DepthController
-    if getattr(bg, _DEPTH_PATCHED, False):
-        return True
-
-    # --- extend __init__ ---
-    _orig_init = DepthController.__init__
-
-    def _init(self, max_depth, marginal_ms=None, exit_margin=None, seed=None,
-              dspark_mode: bool = False, dspark_block_size: Optional[int] = None,
-              dspark_min_block_size: int = _MIN_BLOCK_SIZE):
-        _orig_init(self, max_depth, marginal_ms, exit_margin, seed)
-        self.dspark_mode = bool(dspark_mode)
-        self.dspark_block_size = int(dspark_block_size or self.max_depth + 1)
-        self.dspark_min_block_size = max(2, int(dspark_min_block_size))
-        self.accept_lens: List[int] = []
-        self.draft_lens: List[int] = []
-        if self.dspark_mode:
-            # DSpark starts at the official initial block (4 -> 3 proposals).
-            self.cur = dspark_initial_depth(
-                self.dspark_block_size, self.dspark_min_block_size
-            )
-            # DSpark drives the depth directly from block-level feedback, so
-            # the score-based warmup sweep / probe / exit machinery must not
-            # override ``cur`` or misclassify these cycles as warmup.
-            self._warmup = []
-            self.probe_left = 0
-            self.exit_streak = 0
-            self._streak_spec = 0
-
-    # --- extend observe ---
-    _orig_observe = DepthController.observe
-
-    def _observe(self, used, accepted, cycle_ms, time_sample=True):
-        if self.dspark_mode:
-            self.cycles += 1
-            used = max(0, min(int(used), self.max_depth))
-            accepted = max(0, min(int(accepted), used))
-            # DSpark adaptive control works on BLOCK WIDTHS: the drafter
-            # proposes ``used`` tokens, so the block that was verified spans
-            # ``used + 1`` positions (anchor + drafts).  Record the block
-            # width and convert the official block width back to depth.
-            self.accept_lens.append(int(accepted))
-            self.draft_lens.append(int(used) + 1)
-            self.accept_lens = self.accept_lens[-8:]
-            self.draft_lens = self.draft_lens[-8:]
-            next_block = dspark_next_block_size(
-                self.dspark_block_size,
-                self.accept_lens,
-                self.draft_lens,
-                min_block_size=self.dspark_min_block_size,
-                log=logger,
-            )
-            self.cur = max(0, next_block - 1)
-            return
-        return _orig_observe(self, used, accepted, cycle_ms, time_sample)
-
-    # --- should_exit: DSpark never parks to standard decoding ---
-    _orig_should_exit = DepthController.should_exit
-
-    def _should_exit(self) -> bool:
-        if self.dspark_mode:
-            return False
-        return _orig_should_exit(self)
-
-    DepthController.__init__ = _init
-    DepthController.observe = _observe
-    DepthController.should_exit = _should_exit
-    setattr(bg, _DEPTH_PATCHED, True)
-    logger.info("MiniCPM5 DSpark depth controller installed")
-    return True
-
-
 def make_dspark_depth_controller(depth: int) -> Any:
-    """Factory for a DSpark-adaptive ``_DepthController``.
-
-    Returned to ``_post_init_mtp`` through the model's
-    ``make_mtp_depth_controller`` hook so the block-drafter path uses
-    DSpark's block-level feedback instead of the score-based controller.
-
-    ``depth`` is the chain depth the batch generator resolved
-    (``_omlx_mtp_depth``), which for a MiniCPM5 block drafter is the
-    ``dflash_block_size`` ceiling, so the controller's block width is
-    ``depth + 1`` (the official DFlash convention).
-    """
+    """Factory for a DSpark-adaptive ``_DepthController`` (block width = depth+1)."""
     from omlx.patches.mlx_lm_mtp import batch_generator as bg
 
-    block_size = max(2, int(depth) + 1)
+    block_size = max(2, int(depth))
+    logger.info(
+        "MiniCPM5 dspark_mode controller CREATED: depth=%s block=%s min=%s",
+        depth, block_size, _MIN_BLOCK_SIZE,
+    )
     return bg._DepthController(
         depth,
         dspark_mode=True,
@@ -472,18 +259,11 @@ def make_dspark_depth_controller(depth: int) -> Any:
 
 
 def _patch_post_init_mtp() -> bool:
-    """Route MiniCPM5 (llama) block-drafter cycles to the DSpark controller.
+    """Route MiniCPM5 llama cycles to the DSpark controller.
 
-    Upstream ``_post_init_mtp`` creates the depth controller via
-    ``_dspark_host(model).make_mtp_depth_controller`` when an embedded
-    DSpark host exists, else the score-based ``_DepthController``.  MiniCPM5
-    carries its DSpark as a *separate* drafter (DFlashDrafter), so
-    ``_dspark_host`` is None and the score-based controller would be used.
-
-    This rewrites the controller-creation block of ``_post_init_mtp`` (via
-    ``inspect.getsource`` + ``exec``) so a llama model flagged with
-    ``_omlx_minicpm5_dspark`` gets the DSpark-adaptive controller, while
-    ``_dspark_host`` / the embedded-DSpark path stay untouched.
+    Rewrites ``_post_init_mtp``'s controller-creation block (inspect + exec)
+    so a llama model flagged with ``_omlx_minicpm5_dspark`` gets the
+    DSpark-adaptive controller; embedded-DSpark path stays untouched.
     """
     import inspect
 
@@ -639,14 +419,11 @@ def bind_dspark_drafter(target_model: Any, drafter: Any) -> None:
 
 
 def _patch_attach_drafter() -> bool:
-    """Wrap ``attach_drafter`` so MiniCPM5 DSpark markers are stamped.
+    """Wrap ``attach_drafter`` to stamp the MiniCPM5 DSpark marker.
 
-    Upstream ``attach_drafter`` (in ``omlx.speculative.dflash``) sets the
-    chain/depth markers but knows nothing about DSpark's block-level depth
-    control.  This wraps it: after the drafter is attached, if it carries a
-    Markov head (DSpark), the target's language model gets the
-    ``_omlx_minicpm5_make_mtp_depth_controller`` marker that routes
-    ``_post_init_mtp`` to the DSpark-adaptive controller.
+    Marks the target's language model with
+    ``_omlx_minicpm5_make_mtp_depth_controller`` when the drafter has a
+    Markov head, so ``_post_init_mtp`` routes to the DSpark controller.
     """
     try:
         from omlx.speculative.dflash import attach_drafter as _orig_attach
@@ -695,21 +472,16 @@ def apply() -> bool:
     _resolve_attention_mask_fn()
     seed_ok = _patch_scheduler_seed()
     llama_ok = _patch_llama_language()
-    depth_ok = _patch_depth_controller()
     post_ok = _patch_post_init_mtp()
     attach_ok = _patch_attach_drafter()
-    return seed_ok and llama_ok and depth_ok and post_ok and attach_ok
+    return seed_ok and llama_ok and post_ok and attach_ok
 
 
 def _patch_scheduler_seed() -> bool:
-    """Guard Scheduler._dflash_seed_prefill against N+1 capture lists.
+    """Guard ``Scheduler._dflash_seed_prefill`` against N+1 capture lists.
 
-    Runtime llama wrappers (this module) order hidden_states as the
-    requested captures followed by the head's last-layer hidden, while
-    native llama builds return exactly the requested captures.  The seed
-    path slices the whole list; only the first len(target_layer_ids)
-    entries are the per-layer captures the DFlash context projection
-    expects, so slice to the drafter's layer count before seeding.
+    Slices ``hidden_states`` to the drafter's layer count before seeding
+    (runtime wrappers append the head's last-layer hidden).
     """
     try:
         sched = importlib.import_module("omlx.scheduler")
@@ -761,8 +533,6 @@ __all__ = [
     "install_compat",
     "bind_dspark_drafter",
     "bundled_dspark_path",
-    "dspark_initial_depth",
-    "dspark_next_block_size",
     "is_dspark_drafter",
     "make_dspark_depth_controller",
 ]
