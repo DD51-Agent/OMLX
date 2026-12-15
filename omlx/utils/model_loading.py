@@ -22,7 +22,6 @@ from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
 from ..patches.inkling2.loopcd import apply_loopcd
-from ..patches.kv_ladder_cache import set_kv_ladder_allowed
 from ..patches.inkling2.model import TextArgs
 from ..patches.kimi_k31 import apply_kimi_k31_patch
 from ..patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
@@ -1896,29 +1895,6 @@ def apply_activation_fp16(model: Any, model_settings: Any = None) -> None:
         logger.info("activation dtype: no bfloat16 leaves; nothing to recast")
 
 
-def apply_kv_ladder_switch(model: Any) -> None:
-    """Enable laddered KV growth only for the Nanbeige model.
-
-    The plain ``mlx_lm`` ``KVCache`` ladder patch is global (it replaces
-    ``update_and_fetch``), so it must be scoped to the models that benefit.
-    Nanbeige uses one plain ``KVCache`` per loop-layer and grows in fixed
-    256-token full copies; the ladder removes that churn. All other model
-    types keep the stock growth by leaving the switch off.
-    """
-    # mlx_lm's load() returns a bare nn.Module without a .config attribute,
-    # so the checkpoint model_type is not reachable there. The loaded model
-    # class still carries its defining module, which is the reliable marker
-    # for the Nanbeige model (mlx_lm.models.nanbeige.NanbeigeModel). Anything
-    # else keeps the stock 256-step growth.
-    cls = model.__class__
-    module = getattr(cls, "__module__", "")
-    model_type = getattr(cls, "__name__", "")
-    allowed = module == "mlx_lm.models.nanbeige"
-    set_kv_ladder_allowed(allowed)
-    if allowed:
-        logger.info("KV ladder cache enabled for %s", model_type)
-
-
 def apply_post_load_transforms(model: Any, model_settings: Any = None) -> Any:
     """Apply optional post-load model transforms based on settings.
 
@@ -1958,7 +1934,6 @@ def apply_post_load_transforms(model: Any, model_settings: Any = None) -> Any:
             logger.info(f"IndexCache applied: freq={index_cache_freq}")
 
     apply_loopcd(model, model_settings)
-    apply_kv_ladder_switch(model)
     return model
 
 
