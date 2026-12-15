@@ -2626,20 +2626,6 @@ def _prefill_activity_recent() -> bool:
         return False
 
 
-# 2026-12-15: spec-decode (draft+backbone concurrent) also contends for Metal
-# bandwidth. A standard-step t0 measured while an MTP cycle is active reads too
-# slow -> poisoned tax -> false park at healthy accept.
-_OMLX_MTP_LAST_ACTIVE = [0.0]  # time.monotonic() of last MTP cycle entry
-
-
-def _spec_decode_activity_recent() -> bool:
-    return (time.monotonic() - _OMLX_MTP_LAST_ACTIVE[0]) < _STD_TAX_CONTENTION_WINDOW_S
-
-
-def _omlx_mtp_cycle_active() -> None:
-    _OMLX_MTP_LAST_ACTIVE[0] = time.monotonic()
-
-
 def _prefill_activity_since(since_ts: float) -> bool:
     try:
         return get_prefill_tracker().active_since(since_ts)
@@ -2677,14 +2663,6 @@ def _arm_std_tax_probe(
         logger.debug(
             "MTP loop-tax probe skipped: prefill activity within %.1fs, "
             "t0=%.1fms is contention-contaminated",
-            _STD_TAX_CONTENTION_WINDOW_S,
-            t0_ms,
-        )
-        return
-    if _spec_decode_activity_recent():
-        logger.debug(
-            "MTP loop-tax probe skipped: spec-decode activity within %.1fs, "
-            "t0=%.1fms is draft-contention-contaminated",
             _STD_TAX_CONTENTION_WINDOW_S,
             t0_ms,
         )
@@ -5192,9 +5170,6 @@ def _run_verify_cycle_chain(
     import time
 
     import mlx.core as mx
-
-    # Mark spec-decode activity for tax-probe contention skip.
-    _omlx_mtp_cycle_active()
 
     sync = _cluster_mtp(gen_batch.model)
     follower = sync is not None and not sync.is_leader
