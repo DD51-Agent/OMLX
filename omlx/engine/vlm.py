@@ -3106,8 +3106,8 @@ class VLMBatchedEngine(BaseEngine):
         try:
             from ..patches.minicpm5_dspark import bind_dspark_drafter
             bind_dspark_drafter(language_model, drafter)
-        except Exception:
-            pass
+        except Exception as exc:  # pragma: no cover - not a dspark-capable model
+            logger.debug("bind_dspark_drafter not applied (non-dspark target): %s", exc)
         self._dflash_drafter = drafter
         logger.info(
             "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",

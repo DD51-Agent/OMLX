@@ -17,7 +17,6 @@ import logging
 from typing import Any, Optional
 
 import mlx.core as mx
-import mlx.nn as nn
 
 logger = logging.getLogger(__name__)
 
