@@ -46,7 +46,7 @@ from .. import gguf
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
-from ..api.utils import _try_parse_json
+from ..api.utils import _is_numeric_effort, _nearest_ladder_level, _try_parse_json
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -481,9 +481,10 @@ class ModelSettingsRequest(BaseModel):
     ttl_seconds: int | None = None
     index_cache_freq: int | None = None
     enable_thinking: bool | None = None
-    # Reasoning effort dropdown value ("off"/"on"/level) from the web UI;
-    # _validate_model_settings maps it onto enable_thinking + reasoning_effort.
-    reasoning_effort: str | None = None
+    # Chat reasoning effort (dropdown value: off/on/level, or a numeric
+    # effort such as DeepSeek V4.1's 60). The validate step maps off ->
+    # enable_thinking=False and a level -> enable_thinking=True.
+    reasoning_effort: str | int | float | None = None
     # Keep  thinking blocks in historical turns (None = auto, True when the
     # template supports it). Mirrors ModelSettings.preserve_thinking.
     preserve_thinking: bool | None = None
@@ -4114,7 +4115,8 @@ def _validate_model_settings(entry, settings):
             kwargs["enable_thinking"] = settings["enable_thinking"]
         validate_chat_template_kwargs(kwargs)
 
-    # reasoning_effort (dropdown value: off/on/level) drives enable_thinking + reasoning_effort.
+    # reasoning_effort (dropdown value: off/on/level, or a numeric effort
+    # such as DeepSeek V4.1's 60) drives enable_thinking + reasoning_effort.
     effort = settings.get("reasoning_effort")
     if isinstance(effort, str):
         effort = effort.strip()
@@ -4133,17 +4135,28 @@ def _validate_model_settings(entry, settings):
             lvl for lvl in reasoning_levels(model_info)
             if lvl not in ("off", "on", "auto")
         ]
-        if not allowed:
-            raise HTTPException(
-                status_code=400,
-                detail="This model does not support a reasoning_effort setting.",
-            )
-        if effort not in allowed:
-            raise HTTPException(
-                status_code=400,
-                detail=f"reasoning_effort must be one of {allowed}.",
-            )
-        settings["enable_thinking"] = True
+        # Numeric efforts (e.g. DeepSeek's 60) skip the string-level gate;
+        # the chat-template fallback chain decides if the model rejects one.
+        if _is_numeric_effort(effort):
+            settings["enable_thinking"] = True
+        else:
+            if not allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This model does not support a reasoning_effort setting.",
+                )
+            if effort not in allowed:
+                # Staircase: keep thinking mode by mapping to the closest
+                # supported level instead of rejecting the request.
+                nearest = _nearest_ladder_level(effort, set(allowed))
+                if nearest is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"reasoning_effort must be one of {allowed}.",
+                    )
+                effort = nearest
+            settings["reasoning_effort"] = effort
+            settings["enable_thinking"] = True
 
     if not _entry_is_diffusion_model(entry):
         # Use the same conflict rules and output-setting precedence as profile apply.
