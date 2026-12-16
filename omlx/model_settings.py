@@ -550,8 +550,9 @@ class ModelSettings:
     enable_thinking: Optional[bool] = (
         None  # Explicit toggle for thinking/reasoning mode (None = auto)
     )
-    reasoning_effort: Optional[str] = (
-        None  # Chat reasoning effort level (low/medium/high) (None = model default)
+    reasoning_effort: Optional[str | int | float] = (
+        None  # Chat reasoning effort level (low/medium/high, or a numeric
+        # effort such as DeepSeek's 60) (None = model default)
     )
     # Qwen4-Exp only: keep the large PLE N-gram table on SSD and gather rows
     # through mmap. The runtime may force this on when resident loading cannot

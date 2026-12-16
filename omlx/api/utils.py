@@ -5,6 +5,7 @@ Utility functions for text processing.
 """
 
 import json
+import math
 import re
 from typing import Any, Iterable, List
 
@@ -107,6 +108,70 @@ def cache_reasoning_output(
 
 _THINKING_OFF_EFFORTS = frozenset({"none", "off"})
 
+# Positive reasoning-effort ladder, lowest to highest. off/none are handled
+# separately as explicit thinking-off, so the ladder only holds positive levels.
+_EFFORT_LADDER = ("low", "medium", "high", "xhigh", "max")
+
+# Alias normalization: level word -> ladder index.
+_EFFORT_LADDER_ALIASES = {
+    "low": 0,
+    "minimal": 0,
+    "medium": 1,
+    "moderate": 1,
+    "high": 2,
+    "xhigh": 3,
+    "max": 4,
+    "maximum": 4,
+    "ultra": 4,
+}
+
+
+def _nearest_ladder_level(lv: str, supported: set) -> str | None:
+    """Staircase fallback for a level the model cannot express.
+
+    Match 1: filter the request against the model's supported levels.
+    Match 2: map to the closest supported level — descend the ladder first,
+    then ascend — so the request stays in thinking mode where possible.
+    Match 3 (caller of the caller): return None so the resolution degrades
+    to a bare "on" at the model's default effort.
+    """
+    pos = _EFFORT_LADDER_ALIASES.get(lv)
+    if pos is None:
+        return None  # unknown level word: no sensible ladder position
+    for p in range(pos - 1, -1, -1):          # descend to nearest supported
+        if _EFFORT_LADDER[p] in supported:
+            return _EFFORT_LADDER[p]
+    for p in range(pos + 1, len(_EFFORT_LADDER)):  # ascend when nothing lower
+        if _EFFORT_LADDER[p] in supported:
+            return _EFFORT_LADDER[p]
+    return None
+
+
+def _is_numeric_effort(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        try:
+            return math.isfinite(float(value.strip()))
+        except ValueError:
+            return False
+    return False
+
+
+def _effort_is_zero(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        try:
+            return float(value.strip()) == 0
+        except ValueError:
+            return False
+    return False
+
 
 def resolve_reasoning_effort(
     caller_effort: Any | None,
@@ -115,11 +180,14 @@ def resolve_reasoning_effort(
 ) -> Any | None:
     """Resolve the effective reasoning effort for a request.
 
-    ``off``/``none`` -> thinking explicitly OFF; ``on`` -> ON at the model's
-    default effort; a level the model can't express degrades to ``"on"``.
-    ``auto`` or a missing value means "no request": defer to the model setting,
-    then to ``None``. Caller-first, gated by the supported levels; ``auto`` is
-    never itself a level.
+    ``off``/``none`` (and numeric zero) -> thinking explicitly OFF;
+    ``on`` -> ON at the model's default effort; a level the model can't
+    express maps to the closest supported level (staircase: descend first,
+    then ascend), else falls back to ``"on"``. Numeric efforts
+    (e.g. DeepSeek V4.1's 60) pass through untouched and are forwarded to
+    the chat template. ``auto`` or a missing value means "no request": defer
+    to the model setting, then to ``None``. Caller-first, gated by the
+    supported levels; ``auto`` is never itself a level.
     """
     off = _THINKING_OFF_EFFORTS
     supported = (set(supported_levels) | off) if supported_levels is not None else None
@@ -129,15 +197,24 @@ def resolve_reasoning_effort(
 
     def _resolve(value, original):
         # One value -> the resolved effort, or None when it means "no request".
+        if value is None:
+            return None            # no request: defer to the setting
         lv = _low(value)
-        if lv in off:
-            return original          # explicit thinking-off
-        if lv is None or lv == "auto":
-            return None             # 'auto' == no request; defer to the setting
+        if lv in off or _effort_is_zero(value):
+            return original        # explicit thinking-off
+        if lv == "auto":
+            return None            # 'auto' == no request; defer to the setting
         if lv == "on":
             return "on"
+        # Numeric efforts (int/float or numeric strings) pass through as-is;
+        # the chat-template fallback chain decides if the model rejects one.
+        if lv is None or _is_numeric_effort(value):
+            return original
         if supported is not None and lv not in supported:
-            return "on"            # model can't express this level -> on at default
+            nearest = _nearest_ladder_level(lv, supported)
+            if nearest is not None:
+                return nearest          # closest supported level (staircase)
+            return "on"                 # nothing sensible -> on at default
         return original            # a supported level (or no gate at all)
 
     resolved = _resolve(caller_effort, caller_effort)
@@ -165,15 +242,21 @@ def merge_reasoning_effort_chat_template_kwargs(
             if isinstance(reasoning_effort, str)
             else None
         )
-        if low in _THINKING_OFF_EFFORTS:
+        off = low in _THINKING_OFF_EFFORTS or _effort_is_zero(reasoning_effort)
+        # Forward every concrete level (strings and numerics alike); only a
+        # bare "on"/"auto" string leaves the level to the model default.
+        concrete = not (
+            isinstance(reasoning_effort, str) and low in ("on", "auto")
+        )
+        if off:
             if "enable_thinking" not in merged:
                 merged["enable_thinking"] = False
-            merged.setdefault("reasoning_effort", reasoning_effort)
+            if concrete:
+                merged.setdefault("reasoning_effort", reasoning_effort)
         else:
             if "enable_thinking" not in merged:
                 merged["enable_thinking"] = True
-            # Forward only a concrete effort level, not the bare "on"/"auto".
-            if low not in ("on", "auto", None):
+            if concrete:
                 merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
