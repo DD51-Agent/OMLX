@@ -481,6 +481,9 @@ class ModelSettingsRequest(BaseModel):
     ttl_seconds: int | None = None
     index_cache_freq: int | None = None
     enable_thinking: bool | None = None
+    # Chat reasoning effort (dropdown value: off/on/level). The validate step
+    # maps off -> enable_thinking=False and a level -> enable_thinking=True.
+    reasoning_effort: str | None = None
     # Keep  thinking blocks in historical turns (None = auto, True when the
     # template supports it). Mirrors ModelSettings.preserve_thinking.
     preserve_thinking: bool | None = None
@@ -1284,6 +1287,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.presence_penalty = None
     settings.force_sampling = False
     settings.enable_thinking = None
+    settings.reasoning_effort = None
     settings.preserve_thinking = None
     settings.thinking_budget_enabled = False
     settings.thinking_budget_tokens = None
@@ -2530,7 +2534,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
         levels += efforts
     elif toggle:
         levels.append("on")
-    return levels
+    # 'auto' is not a real stop — it means "defer to the model setting".
+    return [lvl for lvl in levels if lvl != "auto"]
 
 
 def _prefill_helper_status(model_id: str) -> dict | None:
@@ -3318,6 +3323,8 @@ async def update_model_settings(
         )
     if "enable_thinking" in sent:
         current_settings.enable_thinking = request.enable_thinking
+    if "reasoning_effort" in sent:
+        current_settings.reasoning_effort = request.reasoning_effort
     if "deepseek_v41_ced_prefill_enabled" in sent:
         is_v41 = (entry.config_model_type or "").replace("-", "_").lower() == "deepseek_v41"
         # Left unset elsewhere; unset means on for DeepSeek V4.1.
@@ -4109,6 +4116,37 @@ def _validate_model_settings(entry, settings):
         if settings.get("enable_thinking") is not None:
             kwargs["enable_thinking"] = settings["enable_thinking"]
         validate_chat_template_kwargs(kwargs)
+
+    # reasoning_effort (dropdown value: off/on/level) drives enable_thinking + reasoning_effort.
+    effort = settings.get("reasoning_effort")
+    if isinstance(effort, str):
+        effort = effort.strip()
+    if effort == "":
+        effort = None
+    if effort in ("off", "on"):
+        settings["enable_thinking"] = effort == "on"
+        settings["reasoning_effort"] = None
+    elif effort is not None:
+        model_info = {
+            "config_model_type": getattr(entry, "config_model_type", None),
+            "thinking_default": getattr(entry, "thinking_default", None),
+            "reasoning_efforts": getattr(entry, "reasoning_efforts", None),
+        }
+        allowed = [
+            lvl for lvl in reasoning_levels(model_info)
+            if lvl not in ("off", "on", "auto")
+        ]
+        if not allowed:
+            raise HTTPException(
+                status_code=400,
+                detail="This model does not support a reasoning_effort setting.",
+            )
+        if effort not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"reasoning_effort must be one of {allowed}.",
+            )
+        settings["enable_thinking"] = True
 
     if not _entry_is_diffusion_model(entry):
         # Use the same conflict rules and output-setting precedence as profile apply.

@@ -3666,6 +3666,11 @@
                 if (typeof generation.reasoning_effort === 'string') {
                     s.reasoning_effort = generation.reasoning_effort;
                 }
+                // Model-level saved effort (model_settings) wins over the generation_config default.
+                const savedEffort = this.currentModelInfo()?.settings?.reasoning_effort;
+                if (typeof savedEffort === 'string') {
+                    s.reasoning_effort = savedEffort;
+                }
                 const budget = generation.thinking_budget ?? generation.thinking_budget_tokens;
                 if (budget != null) {
                     s.enable_thinking = true;
@@ -3825,8 +3830,21 @@
                 if (mode === 'on_limit') {
                     gen.thinking_budget = this.normalizeThinkingBudgetTokens(s.thinking_budget_tokens);
                 }
-                if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
-                    gen.reasoning_effort = s.reasoning_effort;
+                // Thinking off -> send 'off' (never reuse a setting-side level).
+                if (mode !== 'off') {
+                    let effort = s.reasoning_effort; // caller level
+                    const savedEffort = this.currentModelInfo()?.settings?.reasoning_effort; // model setting
+                    // caller level unsupported by this model -> fall back to the setting
+                    if (effort && !levels.includes(effort)) {
+                        effort = savedEffort;
+                    }
+                    // still missing/invalid -> treat as 'none'
+                    if (!effort || !levels.includes(effort)) {
+                        effort = 'none';
+                    }
+                    gen.reasoning_effort = effort;
+                } else {
+                    gen.reasoning_effort = 'off';
                 }
                 return Object.keys(gen).length ? gen : null;
             },
