@@ -3172,13 +3172,6 @@ class VLMBatchedEngine(BaseEngine):
         if language_model is None:
             raise RuntimeError("VLM engine has no language model for the drafter")
         attach_drafter(language_model, drafter)
-        # MiniCPM5 external DSpark drafter: mark the target so _post_init_mtp
-        # routes its cycles to the DSpark-adaptive (block-width) controller.
-        try:
-            from ..patches.minicpm5_dspark import bind_dspark_drafter
-            bind_dspark_drafter(language_model, drafter)
-        except Exception as exc:  # pragma: no cover - not a dspark-capable model
-            logger.debug("bind_dspark_drafter not applied (non-dspark target): %s", exc)
         self._dflash_drafter = drafter
         logger.info(
             "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",

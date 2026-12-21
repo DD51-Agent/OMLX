@@ -257,132 +257,11 @@ def make_dspark_depth_controller(depth: int) -> Any:
     )
 
 
-def _patch_post_init_mtp() -> bool:
-    """Route MiniCPM5 llama cycles to the DSpark controller.
-
-    Rewrites ``_post_init_mtp``'s controller-creation block (inspect + exec)
-    so a llama model flagged with ``_omlx_minicpm5_dspark`` gets the
-    DSpark-adaptive controller; embedded-DSpark path stays untouched.
-    """
-    import inspect
-
-    try:
-        from omlx.patches.mlx_lm_mtp import batch_generator as bg
-    except Exception as exc:  # pragma: no cover
-        logger.debug("batch_generator not importable: %s", exc)
-        return False
-
-    if getattr(bg, _POST_INIT_PATCHED, False):
-        return True
-
-    try:
-        src = inspect.getsource(bg._post_init_mtp)
-    except (OSError, TypeError) as exc:
-        logger.warning("cannot read _post_init_mtp source: %s", exc)
-        return False
-
-    # Replace the controller-creation expression so a MiniCPM5 llama model
-    # picks the DSpark-adaptive controller.  The marker attribute is set on
-    # the model by bind_dspark_drafter(); upstream's _dspark_host stays None
-    # for llama so embedded-DSpark paths are never entered.
-    old = (
-        '            factory = getattr(\n'
-        '                _dspark_host(gen_batch.model), "make_mtp_depth_controller", None\n'
-        '            )\n'
-        '            if factory is None and hasattr(drafter, "depth_controller_factory"):\n'
-        '                factory = drafter.depth_controller_factory(gen_batch)\n'
-        '            if factory is not None:\n'
-        '                state.controller = factory(depth)\n'
-        '            else:\n'
-        '                state.controller = _DepthController(\n'
-        '                    depth,\n'
-        '                    marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),\n'
-        '                    exit_margin=_effective_loop_tax(gen_batch.model),\n'
-        '                    seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),\n'
-        '                )\n'
-        '                try:\n'
-        "                    # The next sequence starts from this one's latest estimates.\n"
-        '                    gen_batch.model._omlx_mtp_depth_seed = state.controller\n'
-        '                except Exception:\n'
-        '                    pass\n'
-    )
-    new = (
-        '            factory = getattr(\n'
-        '                _dspark_host(gen_batch.model), "make_mtp_depth_controller", None\n'
-        '            )\n'
-        '            if factory is None:\n'
-        '                _m5candidates = [gen_batch.model]\n'
-        '                _m5lm = getattr(gen_batch.model, "language_model", None)\n'
-        '                if _m5lm is not None and _m5lm is not gen_batch.model:\n'
-        '                    _m5candidates.append(_m5lm)\n'
-        '                for _m5cand in _m5candidates:\n'
-        '                    _m5fac = getattr(\n'
-        '                        _m5cand, "_omlx_minicpm5_make_mtp_depth_controller", None\n'
-        '                    )\n'
-        '                    if _m5fac is not None:\n'
-        '                        factory = _m5fac\n'
-        '                        break\n'
-        '            if factory is not None:\n'
-        '                state.controller = factory(depth)\n'
-        '            else:\n'
-        '                state.controller = _DepthController(\n'
-        '                    depth,\n'
-        '                    marginal_ms=getattr(gen_batch.model, "_omlx_mtp_marginal_ms", None),\n'
-        '                    exit_margin=_effective_loop_tax(gen_batch.model),\n'
-        '                    seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),\n'
-        '                )\n'
-        '                try:\n'
-        "                    # The next sequence starts from this one's latest estimates.\n"
-        '                    gen_batch.model._omlx_mtp_depth_seed = state.controller\n'
-        '                except Exception:\n'
-        '                    pass\n'
-    )
-    if old not in src:
-        # Upstream may have shifted indentation/whitespace; fail loud rather
-        # than silently shipping a score-based controller.
-        logger.warning("_post_init_mtp controller block not found; MiniCPM5 "
-                       "will use the score-based controller")
-        return False
-
-    src = src.replace(old, new)
-    # exec in the batch_generator module namespace so all module-level
-    # helpers stay in scope.
-    ns = bg.__dict__
-    exec(compile(src, "<minicpm5_post_init_mtp>", "exec"), ns)
-    setattr(bg, _POST_INIT_PATCHED, True)
-    logger.info("MiniCPM5 _post_init_mtp DSpark controller routing installed")
-    return True
 
 
 # ---------------------------------------------------------------------------
 # 3. Drafter detection and attachment
 # ---------------------------------------------------------------------------
-def bundled_dspark_path(model_path) -> Optional[Any]:
-    """``<model>/<draft-dir>`` when it holds a MiniCPM5 DSpark drafter."""
-    from pathlib import Path
-    import json
-
-    path = Path(model_path)
-    # MiniCPM5 keeps the DSpark drafter either in a ``dspark`` subdir or as a
-    # sibling ``MiniCPM5-2B-DSpark`` directory.  Detect via config.json.
-    candidates = [
-        path / "dspark",
-        path / "DSpark",
-        path.parent / (path.name + "-DSpark"),
-    ]
-    for cand in candidates:
-        cfg = cand / "config.json"
-        if not cfg.is_file():
-            continue
-        try:
-            config = json.loads(cfg.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        archs = set(config.get("architectures") or ())
-        if "Qwen3DSparkModel" in archs or str(config.get("model_type")) == "qwen3":
-            if any(cand.glob("*.safetensors")):
-                return cand
-    return None
 
 
 def is_dspark_drafter(drafter: Optional[Any]) -> bool:
@@ -466,14 +345,6 @@ def _patch_attach_drafter() -> bool:
     return True
 
 
-def apply() -> bool:
-    """Install every MiniCPM5 DSpark hook.  Idempotent.  Returns active."""
-    _resolve_attention_mask_fn()
-    seed_ok = _patch_scheduler_seed()
-    llama_ok = _patch_llama_language()
-    post_ok = _patch_post_init_mtp()
-    attach_ok = _patch_attach_drafter()
-    return seed_ok and llama_ok and post_ok and attach_ok
 
 
 def _patch_scheduler_seed() -> bool:
@@ -520,18 +391,18 @@ def install_compat() -> bool:
     """
     seed_ok = _patch_scheduler_seed()
     llama_ok = _patch_llama_language()
-    if seed_ok and llama_ok:
+    attach_ok = _patch_attach_drafter()
+    if seed_ok and llama_ok and attach_ok:
         logger.info(
-            "DFlash capture compat installed (seed-prefill guard + llama hooks)"
+            "MiniCPM5 DSpark compat installed "
+            "(seed-prefill guard + llama hooks + drafter marker)"
         )
-    return seed_ok and llama_ok
+    return seed_ok and llama_ok and attach_ok
 
 
 __all__ = [
-    "apply",
     "install_compat",
     "bind_dspark_drafter",
-    "bundled_dspark_path",
     "is_dspark_drafter",
     "make_dspark_depth_controller",
 ]
