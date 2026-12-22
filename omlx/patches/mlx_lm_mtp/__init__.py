@@ -122,23 +122,23 @@ def apply_mlx_lm_mtp_patch() -> bool:
     if not cache_rollback.apply():
         return False
     if not gemma4_text_model.apply():
-        logger.debug("gemma4 text sanitize patch did not apply (likely import error)")
+        pass
     if not qwen35_model.apply():
+        pass
         # Qwen models are the main target; if the qwen patch refuses we
         # still continue so DeepSeek-V4 users aren't blocked.
-        logger.debug("Qwen3.5/3.6 MTP patch did not apply (likely import error)")
     if not deepseek_v4_model.apply():
-        logger.debug("DeepSeek-V4 MTP patch did not apply (likely missing base patch)")
+        pass
     if not glm_moe_dsa_model.apply():
-        logger.debug("GLM-5.2 MTP patch did not apply (likely missing base patch)")
+        pass
     if not step3p7_model.apply():
-        logger.debug("Step-3.7 MTP patch did not apply (likely missing base patch)")
+        pass
     if not nemotron_h_model.apply():
-        logger.debug("nemotron_h MTP patch did not apply (likely import error)")
+        pass
     elif not nemotron_h_chain.apply():
-        logger.debug("nemotron_h MTP chain patch did not apply")
+        pass
     if not sensenova_loop_lm_mtp.apply():
-        logger.debug("loop9b LM MTP patch did not apply (likely not a loop9b model)")
+        pass
     if not batch_generator.apply():
         logger.warning(
             "BatchGenerator MTP dispatch patch failed; MTP path will be inactive"
@@ -152,7 +152,7 @@ def apply_mlx_lm_mtp_patch() -> bool:
 
         apply_verify_qmm_patch()
     except Exception:
-        logger.debug("verify qmm patch not applied", exc_info=True)
+        pass
 
     from ..deepseek_v4.decode_consistency import apply as apply_ds_consistency
 

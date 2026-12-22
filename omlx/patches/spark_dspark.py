@@ -386,7 +386,7 @@ def load_spark_dspark_drafter(
     # no explicit materialization: MLX resolves the cross-stream dependency
     # lazily at eval time.
     drafter = wrap_spark_dspark(model, str(path), depth, fixed)
-    logger.info(
+    logger.warning(
         "Spark DSpark drafter loaded: path=%s block=%d depth=%d adaptive=%s "
         "target_layers=%s",
         path,
@@ -433,7 +433,7 @@ def _patch_gate_output_sigmoid() -> bool:
 
     _variants.gate_output = _gate_output
     _variants._omlx_gate_output_patched = True
-    logger.info("Spark gate_output sigmoid hook installed")
+    logger.warning("Spark gate_output sigmoid hook installed")
     return True
 
 
@@ -450,7 +450,6 @@ def _patch_spark2_5_capture() -> bool:
         from mlx_lm.models import spark2_5 as spark_mod
         from mlx_vlm.models.base import LanguageModelOutput
     except Exception as e:  # pragma: no cover
-        logger.debug("Spark capture patch unavailable: %s", e)
         return False
 
     inner = spark_mod.Spark2_5Model
@@ -561,9 +560,9 @@ def _patch_spark2_5_capture() -> bool:
             return True
 
         outer.mtp_partial_rollback = _spark_mtp_partial_rollback
-        logger.info("Spark2_5 mtp_partial_rollback hook installed")
+        logger.warning("Spark2_5 mtp_partial_rollback hook installed")
 
-    logger.info("Spark2_5 capture patch applied (inner+outer)")
+    logger.warning("Spark2_5 capture patch applied (inner+outer)")
     return True
 
 
@@ -609,12 +608,10 @@ def _patch_spark_dspark_depth_controller() -> bool:
     try:
         from omlx.patches.mlx_lm_mtp import batch_generator as bg
     except Exception as exc:  # pragma: no cover
-        logger.debug("batch_generator not importable: %s", exc)
         return False
     try:
         from omlx.speculative.dflash.drafter import DFlashDrafter
     except Exception as exc:  # pragma: no cover
-        logger.debug("DFlashDrafter not importable: %s", exc)
         return False
 
     if getattr(DFlashDrafter, _SPARK_DEPTH_PATCHED, False):
@@ -632,14 +629,14 @@ def _patch_spark_dspark_depth_controller() -> bool:
                     dspark_mode=True,
                     dspark_block_size=block_total,
                 )
-                logger.info(
+                logger.warning(
                     "Spark DSpark dspark_mode controller CREATED: depth=%d "
                     "block=%d min=%d",
                     depth, block_total, controller.dspark_min_block_size,
                 )
                 return controller
 
-            logger.info(
+            logger.warning(
                 "Spark DSpark depth controller factory active (block=%d)",
                 block_total,
             )
@@ -648,5 +645,5 @@ def _patch_spark_dspark_depth_controller() -> bool:
 
     DFlashDrafter.depth_controller_factory = _patched_factory
     setattr(DFlashDrafter, _SPARK_DEPTH_PATCHED, True)
-    logger.info("Spark DSpark dspark_mode depth controller installed")
+    logger.warning("Spark DSpark dspark_mode depth controller installed")
     return True

@@ -46,7 +46,6 @@ def _patch_loop_mtp_attach() -> None:
         from mlx_vlm.models.sensenova_loop import language as sl_lang
         from mlx_vlm.models.qwen3_5 import language as q35_lang
     except Exception as e:  # pragma: no cover
-        logger.debug("loop MTP attach patch skipped: %s", e)
         return
 
     cls = sl_lang.LanguageModel
@@ -55,7 +54,6 @@ def _patch_loop_mtp_attach() -> None:
 
     # qwen35_vlm_runtime registered MTPDecoderLayer/MTPModule on q35_lang.
     if not hasattr(q35_lang, "MTPModule"):
-        logger.debug("MTPModule not registered (qwen35_vlm_runtime not applied)")
         return
 
     original_init = cls.__init__
@@ -85,7 +83,6 @@ def _patch_loop_mtp_attach() -> None:
 
     cls.__init__ = _init
     setattr(cls, "_sl_mtp_attached", True)
-    logger.debug("loop9b LanguageModel MTPModule attached")
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +93,6 @@ def _patch_loop_mtp_forward() -> None:
     try:
         from mlx_vlm.models.sensenova_loop import language as sl_lang
     except Exception as e:  # pragma: no cover
-        logger.debug("loop mtp_forward patch skipped: %s", e)
         return
 
     cls = sl_lang.LanguageModel
@@ -135,7 +131,6 @@ def _patch_loop_mtp_forward() -> None:
     cls.mtp_forward = mtp_forward
     cls.make_mtp_cache = make_mtp_cache
     setattr(cls, "_sl_mtp_forward_patched", True)
-    logger.debug("loop9b LanguageModel mtp_forward/make_mtp_cache added")
 
 
 # ---------------------------------------------------------------------------
@@ -163,12 +158,12 @@ def apply() -> bool:
         _patch_loop_verify_capacity()
         _patch_loop_validate_speculation()
     except Exception as e:  # pragma: no cover
-        logger.debug("loop multi-visit spec patches (MTP) failed: %s", e)
+        pass
     _patch_loop_language_model_call("_sl_spec_verify_bypassed")
     _patch_loop_mtp_attach()
     _patch_loop_mtp_forward()
     _APPLIED = True
-    logger.info("sensenova_loop_lm_mtp.apply() applied")
+    logger.warning("sensenova_loop_lm_mtp.apply() applied")
     return True
 
 
@@ -185,7 +180,6 @@ def _patch_loop_verify_capacity() -> None:
         )
         from mlx_vlm.speculative.cache_state import start_speculative_cache
     except Exception as e:  # pragma: no cover
-        logger.debug("verifier verify capacity patch skipped: %s", e)
         return
 
     if getattr(Qwen3_5BatchInvariantForward, "_sl_verify_capacity_patched", False):
@@ -226,10 +220,6 @@ def _patch_loop_verify_capacity() -> None:
         count = _loop_eval_count(language_model)
         length = inputs.shape[1] * count if count > 1 else inputs.shape[1]
         if count > 1:
-            logger.debug(
-            "SL-VERIFY-CAP: loop count=%d length=%d (orig=%d)",
-                count, length, inputs.shape[1],
-            )
             _set_multi_visit(language_model, cache if cache is not None else [], count)
         transaction = start_speculative_cache(
             cache if cache is not None else [], length
@@ -244,14 +234,12 @@ def _patch_loop_verify_capacity() -> None:
 
     Qwen3_5BatchInvariantForward.verify = _patched_verify
     setattr(Qwen3_5BatchInvariantForward, "_sl_verify_capacity_patched", True)
-    logger.debug("Qwen3.5 verifier verify capacity patch installed")
 
 def _patch_loop_validate_speculation() -> None:
     """Relax commit validation for multi-visit loop slots to a lower bound."""
     try:
         from mlx_vlm.models.cache import ArraysCache
     except Exception as e:  # pragma: no cover
-        logger.debug("validate_speculation patch skipped: %s", e)
         return
 
     if getattr(ArraysCache, "_sl_validate_patched", False):
@@ -294,7 +282,6 @@ def _patch_loop_validate_speculation() -> None:
 
     ArraysCache.validate_speculation = _patched_validate
     setattr(ArraysCache, "_sl_validate_patched", True)
-    logger.debug("ArraysCache.validate_speculation relaxed for loop slots")
 
     # Also patch commit_speculation: multi-visit slots hold count concatenated segments.
     orig_commit = ArraysCache.commit_speculation
@@ -334,7 +321,6 @@ def _patch_loop_validate_speculation() -> None:
 
     ArraysCache.commit_speculation = _patched_commit
     setattr(ArraysCache, "_sl_commit_patched", True)
-    logger.debug("ArraysCache.commit_speculation handles multi-visit slots")
 
 def _patch_loop_language_model_call(guard_flag: str) -> None:
     """Bypass the native speculative_verify ValueError via the qwen3_5 base."""
@@ -342,7 +328,6 @@ def _patch_loop_language_model_call(guard_flag: str) -> None:
         from mlx_vlm.models.sensenova_loop import language as sl_lang
         from mlx_vlm.models.qwen3_5 import language as q35_lang
     except Exception as e:  # pragma: no cover
-        logger.debug("loop LanguageModel call patch skipped: %s", e)
         return
 
     cls = sl_lang.LanguageModel
@@ -376,7 +361,6 @@ def _patch_loop_language_model_call(guard_flag: str) -> None:
 
     cls.__call__ = _patched_call
     setattr(cls, guard_flag, True)
-    logger.debug("loop9b LanguageModel.__call__ speculative_verify bypassed (%s)", guard_flag)
 
 
 # --------------------------------------------------------------------------- #

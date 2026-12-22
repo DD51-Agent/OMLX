@@ -130,7 +130,6 @@ def apply() -> bool:
     try:
         from mlx_lm.generate import BatchGenerator, GenerationBatch
     except ImportError:
-        logger.debug("mlx_lm.generate GenerationBatch/BatchGenerator not importable")
         return False
 
     if not hasattr(GenerationBatch, "_omlx_mtp_patched"):
@@ -150,7 +149,7 @@ def apply() -> bool:
             if uids:
                 reason = _ineligibility_reason(self)
                 if reason:
-                    logger.debug("MTP path not active: %s", reason)
+                    pass
 
         def patched_next(self, *args, **kwargs):
             model = getattr(self, "model", None)
@@ -178,18 +177,13 @@ def apply() -> bool:
                         )
                         policy.observe_standard(elapsed)
                         if elapsed is not None:
-                            logger.debug(
-                                "Lightning MTP ordinary batch sample: rows=%d ms=%.3f",
-                                len(self.uids),
-                                elapsed,
-                            )
+                            pass
                     return result
                 try:
                     batch_state = _prepare_mtp_batch_state_for_next(self)
                     if batch_state is not None:
                         return _mtp_batch_next(self, batch_state)
                 except _MtpStepFallback as exc:
-                    logger.debug("MTP batch next() fallback to standard step: %s", exc)
                     if not _reconcile_mtp_batch_to_standard(self):
                         raise RuntimeError(
                             "Lightning MTP could not restore the committed batch cache"
@@ -225,7 +219,6 @@ def apply() -> bool:
                                 first_sent = False
                             return _mtp_next(self, state)
                     except _MtpStepFallback as exc:
-                        logger.debug("MTP next() fallback to standard step: %s", exc)
                         active = getattr(self, "_omlx_mtp_state", None)
                         if active is not None:
                             if not _reconcile_mtp_to_standard(self, active):
@@ -642,7 +635,7 @@ def _log_multirow_mtp_inactive_once(gen_batch: Any) -> None:
     if not _mtp_common_eligible(gen_batch):
         return
     gen_batch._omlx_mtp_inactive_logged = True
-    logger.info(
+    logger.warning(
         "MTP inactive for %d-row batch: %s",
         len(uids),
         _ineligibility_reason(gen_batch) or "activation deferred",
@@ -687,7 +680,7 @@ def _maybe_clear_multirow_marker(gen_batch: Any) -> None:
         except Exception:
             return
     gen_batch._omlx_mtp_saw_standard_multirow_decode = False
-    logger.info("MTP singleton recovery: multirow marker cleared (compact cache)")
+    logger.warning("MTP singleton recovery: multirow marker cleared (compact cache)")
 
 
 def _is_mtp_eligible(gen_batch: Any) -> bool:
@@ -1035,7 +1028,7 @@ def _maybe_finish_mtp_reentry_probe(
     except AttributeError:
         pass
     state.reentry_probe = False
-    logger.info("MTP[%s] re-entry probe succeeded", state.uid)
+    logger.warning("MTP[%s] re-entry probe succeeded", state.uid)
     return True
 
 
@@ -1134,7 +1127,6 @@ def _drop_mtp_state(
         delattr(gen_batch, "_omlx_mtp_state")
     except AttributeError:
         pass
-    logger.debug("MTP state dropped: %s", reason)
     return state
 
 
@@ -1196,7 +1188,6 @@ def _drop_mtp_batch_state(
         delattr(gen_batch, "_omlx_mtp_batch_state")
     except AttributeError:
         pass
-    logger.debug("MTP batch state dropped: %s", reason)
     return batch_state
 
 
@@ -1423,7 +1414,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
     if hasattr(gen_batch, "_omlx_mtp_park_state"):
         # A singleton timing decision does not describe shared verification.
         del gen_batch._omlx_mtp_park_state
-    logger.info(
+    logger.warning(
         "Lightning MTP batch activated for %d sequences",
         len(gen_batch.uids),
     )
@@ -1570,13 +1561,13 @@ def _prepare_mtp_state_for_next(gen_batch: Any) -> Optional[_MtpState]:
     # cannot strand the cooldown marker beside a normal MTP state.
     if park_state is not None:
         state.reentry_probe = True
-        logger.info(
+        logger.warning(
             "MTP[%s] re-entry probe started after %d standard tokens",
             state.uid,
             park_state.cooldown_tokens,
         )
 
-    logger.info(
+    logger.warning(
         "MTP path activated for uid=%s (model has mtp_forward, batch=1, primed=%d)",
         state.uid,
         max(0, int(getattr(state, "hist_offset", 0)) - 1),
@@ -1693,7 +1684,7 @@ def _reconcile_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
             from mlx_lm.models.cache import TokenBuffer
 
             gen_batch._token_context[0] = TokenBuffer(list(tokens))
-        logger.info(
+        logger.warning(
             "MTP reconciled to standard on reshape (uid=%s tokens=%d chunks=%d "
             "queue=%d, %.2fs)",
             getattr(state, "uid", "?"),
@@ -2678,19 +2669,8 @@ def _arm_std_tax_probe(
         return
     if since_ts is not None:
         if _prefill_activity_since(since_ts):
-            logger.debug(
-                "MTP loop-tax probe skipped: prefill activity during the run, "
-                "t0=%.1fms is contention-contaminated",
-                t0_ms,
-            )
             return
     elif _prefill_activity_recent():
-        logger.debug(
-            "MTP loop-tax probe skipped: prefill activity within %.1fs, "
-            "t0=%.1fms is contention-contaminated",
-            _STD_TAX_CONTENTION_WINDOW_S,
-            t0_ms,
-        )
         return
     gen_batch._omlx_mtp_tax_probe = {
         "t0": float(t0_ms),
@@ -2736,10 +2716,6 @@ def _record_std_tax_sample(gen_batch: Any, duration_ms: float) -> None:
         else _prefill_activity_recent()
     )
     if contended:
-        logger.debug(
-            "MTP loop-tax probe discarded: prefill activity during the "
-            "std sampling window"
-        )
         return
     tax = min(_STD_TAX_MAX, max(1.0, probe["t0"] / t_std))
     model = getattr(gen_batch, "model", None)
@@ -2753,7 +2729,7 @@ def _record_std_tax_sample(gen_batch: Any, duration_ms: float) -> None:
         model._omlx_mtp_loop_tax_ts = time.monotonic()
     except Exception:
         return
-    log = logger.info if tax >= _STD_TAX_WARN else logger.debug
+    log = logger.info if tax >= _STD_TAX_WARN else logger.warning
     log(
         "MTP loop tax measured: %.3f (parked t0=%.1fms, std step=%.1fms)",
         tax,
@@ -3084,7 +3060,7 @@ class _DepthController:
             self.cur = self._best()
             self._ms_probe = 0.0
             if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("MTP controller warmup done: %s", self.describe())
+                pass
             return
 
         # Confirm a losing verdict before it can hand off (EXIT_CONFIRM).
@@ -3922,7 +3898,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
                         _m5src = "adapter._language_model"
             if _m5fac is None:
                 _m5src = "NONE"
-            logger.info(
+            logger.warning(
                 "MiniCPM5 dspark_mode factory: src=%s found=%s", _m5src, _m5fac is not None
             )
             if _m5fac is not None:
@@ -4137,14 +4113,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             policy.limit_depth(limit(states))
         policy.observe_mtp(depths[0], accepted, elapsed, stable=depths[0] == requested)
         if elapsed is not None:
-            logger.debug(
-                "Lightning MTP batch cost: rows=%d depth=%d accepts=%s ms=%.3f next_depth=%d",
-                len(states),
-                depths[0],
-                accepted,
-                elapsed,
-                policy.cur,
-            )
+            pass
         park = policy.should_park()
     if sync is not None and policy is not None:
         # Every rank asks once per cycle: rank zero alone may have measured it.
@@ -4154,7 +4123,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             raise RuntimeError("Lightning MTP could not restore batch parking state")
         policy.park()
         _batch_park_memory(gen_batch.model).parked(policy)
-        logger.info(
+        logger.warning(
             "Lightning MTP batch parked: rows=%d standard_ms=%.3f cooldown=%d",
             len(states),
             median(policy.standard) if policy.standard else 0.0,
@@ -4386,14 +4355,14 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     if state.controller is not None:
         describe = getattr(state.controller, "describe", None)
         if describe is not None and logger.isEnabledFor(logging.DEBUG):
-            logger.debug("MTP[%s] park decision: %s", state.uid, describe())
+            pass
         _arm_std_tax_probe(
             gen_batch,
             state.controller.t.get(0),
             state.uid,
             since_ts=getattr(state.controller, "started_ts", None),
         )
-    logger.info(
+    logger.warning(
         "MTP[%s] parked for %d standard tokens before re-entry probe",
         state.uid,
         park_state.cooldown_tokens,
@@ -4533,7 +4502,7 @@ def _log_mtp_stats(
             f" in {stats.copy_cycles}"
         )
     tpc = total_emits / stats.cycles if stats.cycles else 0.0
-    logger.info(
+    logger.warning(
         "%s[%s] finish=%s tokens=%d cycles=%d tok/cycle=%.2f accept=%d/%d (%s)%s "
         "emits[init=%d,draft=%d,bonus=%d,verify=%d] "
         "timing[backbone=%.1fms mtp=%.1fms sample=%.1fms cache=%.1fms copy=%.1fms]",
@@ -5848,7 +5817,6 @@ def _chain_rollback(
             )
             return True
         except Exception as exc:
-            logger.debug("rollback_speculative_cache failed: %s", exc, exc_info=True)
             return False
     # VLM adapters keep the rollback hook on the inner language model.
     rollback = None
@@ -5864,7 +5832,6 @@ def _chain_rollback(
         try:
             return bool(rollback(prompt_cache, accepted, num_drafts))
         except Exception as exc:
-            logger.debug("mtp_partial_rollback failed: %s", exc)
             return False
     if accepted == 0 and num_drafts == 1:
         return _restore_or_trim_caches(prompt_cache)

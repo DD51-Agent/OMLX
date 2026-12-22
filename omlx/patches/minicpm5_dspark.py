@@ -46,7 +46,6 @@ def _patch_llama_language() -> bool:
     try:
         import mlx_vlm.models.llama.language as lang
     except Exception as exc:  # pragma: no cover - environment without mlx-vlm
-        logger.debug("mlx_vlm llama not importable: %s", exc)
         return False
 
     if getattr(lang, _LLAMA_PATCHED, False):
@@ -224,7 +223,7 @@ def _patch_llama_language() -> bool:
     lang.LanguageModel.rollback_speculative_cache = _rollback_speculative_cache
     lang.LanguageModel.mtp_partial_rollback = _mtp_partial_rollback
     setattr(lang, _LLAMA_PATCHED, True)
-    logger.info("MiniCPM5 llama capture/rollback hooks installed")
+    logger.warning("MiniCPM5 llama capture/rollback hooks installed")
     return True
 
 
@@ -245,7 +244,7 @@ def make_dspark_depth_controller(depth: int) -> Any:
     from omlx.patches.mlx_lm_mtp import batch_generator as bg
 
     block_size = max(2, int(depth))
-    logger.info(
+    logger.warning(
         "MiniCPM5 dspark_mode controller CREATED: depth=%s block=%s min=%s",
         depth, block_size, _MIN_BLOCK_SIZE,
     )
@@ -289,7 +288,7 @@ def bind_dspark_drafter(target_model: Any, drafter: Any) -> None:
         make_dspark_depth_controller
     )
     language_model._omlx_minicpm5_dspark = True
-    logger.info(
+    logger.warning(
         "MiniCPM5 DSpark drafter bound to %s (block depth %d)",
         type(target_model).__name__,
         int(getattr(drafter, "depth", 1) or 1),
@@ -306,7 +305,6 @@ def _patch_attach_drafter() -> bool:
     try:
         from omlx.speculative.dflash import attach_drafter as _orig_attach
     except Exception as exc:  # pragma: no cover
-        logger.debug("speculative.dflash not importable: %s", exc)
         return False
 
     if getattr(_orig_attach, _ATTACH_PATCHED, False):
@@ -341,7 +339,7 @@ def _patch_attach_drafter() -> bool:
     # Marking the wrapper makes the guard trip on the next call so the
     # true original is wrapped exactly once per process.
     setattr(_attach, _ATTACH_PATCHED, True)
-    logger.info("MiniCPM5 attach_drafter wrapper installed")
+    logger.warning("MiniCPM5 attach_drafter wrapper installed")
     return True
 
 
@@ -377,7 +375,7 @@ def _patch_scheduler_seed() -> bool:
 
     cls._dflash_seed_prefill = _seed_prefill_guarded
     setattr(cls, _SEED_GUARDED, True)
-    logger.info("DFlash seed-prefill layer-count guard installed")
+    logger.warning("DFlash seed-prefill layer-count guard installed")
     return True
 
 
@@ -393,7 +391,7 @@ def install_compat() -> bool:
     llama_ok = _patch_llama_language()
     attach_ok = _patch_attach_drafter()
     if seed_ok and llama_ok and attach_ok:
-        logger.info(
+        logger.warning(
             "MiniCPM5 DSpark compat installed "
             "(seed-prefill guard + llama hooks + drafter marker)"
         )
