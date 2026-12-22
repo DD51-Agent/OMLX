@@ -75,6 +75,7 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
@@ -643,11 +644,10 @@ def _normalize_profile_settings(
 ) -> dict[str, Any] | None:
     if value is None:
         return None
-    filtered = (filter_universal_fields if universal else filter_profile_fields)(value)
+    filter_fields = filter_universal_fields if universal else filter_profile_fields
     # Reuse the settings API's types and validators, preserving absent fields.
-    return ModelSettingsRequest.model_validate(filtered).model_dump(
-        exclude_unset=True, exclude_none=True
-    )
+    request = ModelSettingsRequest.model_validate(filter_fields(value))
+    return filter_fields(request.model_dump(exclude_unset=True))
 
 
 class ApplyRecipeRequest(BaseModel):
@@ -2588,7 +2588,8 @@ def _model_options(model_info: dict, settings) -> dict:
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
@@ -3849,16 +3850,8 @@ async def update_model_settings(
             profile_settings = profile.get("settings", {}) or {}
             candidate = current_settings.to_dict()
             diverged = False
-            for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
-                    continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
+            for key, expected in filter_profile_fields(profile_settings).items():
+                if candidate.get(key) != expected:
                     diverged = True
                     break
             if diverged:
