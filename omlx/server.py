@@ -5100,6 +5100,7 @@ def _merge_chat_template_kwargs(
         merge_reasoning_effort_chat_template_kwargs(
             request.chat_template_kwargs,
             resolved_effort,
+            supported_levels,
         ),
     )
 
@@ -8227,6 +8228,7 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
+    supported_levels = _reasoning_supported_levels(resolved_model)
     effort = request.output_config.effort if request.output_config else None
     if getattr(request.thinking, "type", None) == "disabled":
         effort = None
@@ -8237,8 +8239,9 @@ async def _prepare_anthropic_prompt(
             resolve_reasoning_effort(
                 effort,
                 ms.reasoning_effort if ms else None,
-                _reasoning_supported_levels(resolved_model),
+                supported_levels,
             ),
+            supported_levels,
         ),
     )
     forced_keys = forced_ct_keys(ms)
@@ -9133,6 +9136,7 @@ async def create_response(
         ms = get_model_settings_for_request(request.model)
         if ms:
             reasoning_parser = ms.reasoning_parser
+        supported_levels = _reasoning_supported_levels(resolved_model)
         merged_ct_kwargs = merge_chat_template_request_kwargs(
             ms,
             merge_reasoning_effort_chat_template_kwargs(
@@ -9144,8 +9148,9 @@ async def create_response(
                         else None
                     ),
                     ms.reasoning_effort if ms else None,
-                    _reasoning_supported_levels(resolved_model),
+                    supported_levels,
                 ),
+                supported_levels,
             ),
         )
 

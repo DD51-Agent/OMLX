@@ -230,14 +230,22 @@ def resolve_reasoning_effort(
 def merge_reasoning_effort_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any] | None,
     reasoning_effort: Any | None,
+    supported_levels: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
     """Forward an API reasoning effort and set the template's thinking switch.
 
     ``off``/``none`` turn thinking off (``enable_thinking=False``); ``on`` and
-    any positive effort level turn it on (``enable_thinking=True``).  A
-    specific level (not ``on``) is also forwarded as ``reasoning_effort``.
-    An explicit ``enable_thinking`` / ``reasoning_effort`` already present in
-    the caller's template kwargs still wins (setdefault semantics).
+    any positive effort level turn it on (``enable_thinking=True``).
+
+    The level is only forwarded to the template as ``reasoning_effort`` when
+    the model supports a level ladder (``supported_levels`` provided).  A
+    model without level support gets the switch alone: injecting a foreign
+    key would only confuse its template.  No placeholder value is ever
+    forwarded (the off switch itself, "on"/"auto", or a level a model
+    cannot express) -- when there is no meaningful value, the
+    ``reasoning_effort`` key is simply not set.  An explicit
+    ``enable_thinking`` / ``reasoning_effort`` already present in the
+    caller's template kwargs still wins (setdefault semantics).
     """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
@@ -247,20 +255,22 @@ def merge_reasoning_effort_chat_template_kwargs(
             else None
         )
         off = low in _THINKING_OFF_EFFORTS or _effort_is_zero(reasoning_effort)
-        # Forward every concrete level (strings and numerics alike); only a
-        # bare "on"/"auto" string leaves the level to the model default.
+        # A concrete level (string level or numeric) is forwarded only when
+        # the model supports a level ladder.  The off switch is a pure
+        # switch state, never a level value, so it is never forwarded.
         concrete = not (
             isinstance(reasoning_effort, str) and low in ("on", "auto")
+        )
+        forward_level = (
+            concrete and not off and supported_levels is not None
         )
         if off:
             if "enable_thinking" not in merged:
                 merged["enable_thinking"] = False
-            if concrete:
-                merged.setdefault("reasoning_effort", reasoning_effort)
         else:
             if "enable_thinking" not in merged:
                 merged["enable_thinking"] = True
-            if concrete:
+            if forward_level:
                 merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
