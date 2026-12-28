@@ -1348,11 +1348,15 @@ def _resolve_store_view(
 
     stacked = _GLUStoreView(store, path)
     parent = path.rsplit(".", 1)[0] if "." in path else ""
-    view = (
-        stacked
-        if stacked.has("gate_proj", "weight")
-        else _GLUStoreView(store, parent, per_expert=True)
-    )
+    if stacked.has("gate_proj", "weight"):
+        view = stacked
+    else:
+        view = _GLUStoreView(store, parent, per_expert=True)
+        if not view.has("gate_proj", "weight"):
+            # 原生 experts 布局（oQ4e 无 language_model 前缀）
+            view = _GLUStoreView(
+                store, parent.removeprefix("language_model."), per_expert=True
+            )
 
     for proj in _PROJS:
         lin = getattr(glu, proj)
