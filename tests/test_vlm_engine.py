@@ -10,10 +10,12 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
 import importlib
 import io
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -297,6 +299,26 @@ class TestVLMToolForwarding:
             cached_tokens=0,
             first_token_at=None,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_prepared_text_prompt_does_not_wait_for_the_engine_thread(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        busy = threading.Event()
+        executor.submit(busy.wait)
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = SimpleNamespace(_mlx_executor=executor)
+        prepared = vlm_module._VLMPreparedPrompt("hi", [1, 2])
+        try:
+            inputs = await asyncio.wait_for(
+                engine._chat_inputs([], None, {"_prepared_prompt": prepared}), 5
+            )
+        finally:
+            busy.set()
+            executor.shutdown(wait=False)
+        assert inputs[0] == [1, 2]
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(
@@ -1275,6 +1297,22 @@ class TestApplyOcrPrompt:
         custom = self._make_image_messages("Table Recognition:")
         assert engine._apply_ocr_prompt(custom) == custom
 
+    def test_nemotron_parse_default_prompt_and_ocr_membership(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine.is_ocr_model is True
+
+        injected = engine._apply_ocr_prompt(self._make_image_messages(""))
+        assert injected[0]["content"][0]["text"].startswith(
+            "</s><s><predict_bbox><predict_classes><output_markdown>"
+        )
+
+    def test_nemotron_parse_repetition_context_default(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine._repetition_context_size({}) == 0
+        assert engine._repetition_context_size({"repetition_context_size": 64}) == 64
+        other = _make_loaded_engine(model_type="glm_ocr")
+        assert other._repetition_context_size({}) is None
+
     @pytest.mark.parametrize(
         "sparse, expected",
         [
@@ -1879,17 +1917,30 @@ class TestPrepareVisionInputs:
         mock_prepare.assert_called_once()
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @pytest.mark.parametrize(
+        "model_type, image_token, slot, literal",
+        [
+            (
+                "qwen3_vl",
+                "<|image_pad|>",
+                "<|vision_start|><|image_pad|><|vision_end|>",
+                "<|image_pad|>",
+            ),
+            ("locateanything", "<IMG_CONTEXT>", "<image-1>", "<image-2>"),
+        ],
+    )
     @patch("mlx_vlm.utils.prepare_inputs")
-    def test_literal_image_token_in_text_leaves_one_placeholder(self, mock_prepare):
-        engine = self._setup_engine_for_vision(model_type="qwen3_vl")
-        engine._processor.image_token = "<|image_pad|>"
+    def test_literal_image_token_in_text_leaves_one_placeholder(
+        self, mock_prepare, model_type, image_token, slot, literal
+    ):
+        engine = self._setup_engine_for_vision(model_type=model_type)
+        engine._processor.image_token = image_token
         engine._literal_media_pattern = vlm_module._literal_media_token_pattern(
-            engine._processor, engine._tokenizer, "qwen3_vl"
+            engine._processor, engine._tokenizer, model_type
         )
         engine._processor.apply_chat_template.side_effect = (
             lambda messages, **kwargs: "".join(
-                part.get("text", "<|vision_start|><|image_pad|><|vision_end|>")
-                for part in messages[0]["content"]
+                part.get("text", slot) for part in messages[0]["content"]
             )
         )
         mock_prepare.return_value = {
@@ -1901,7 +1952,7 @@ class TestPrepareVisionInputs:
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": "data:,"}},
-                    {"type": "text", "text": "What does <|image_pad|> mean?"},
+                    {"type": "text", "text": f"What does {literal} mean?"},
                 ],
             }
         ]
@@ -1909,8 +1960,7 @@ class TestPrepareVisionInputs:
         engine._prepare_vision_inputs(messages, [Image.new("RGB", (4, 4), "red")])
 
         assert mock_prepare.call_args[1]["prompts"] == [
-            "<|vision_start|><|image_pad|><|vision_end|>"
-            "What does <\u200b|image_pad|> mean?"
+            f"{slot}What does <\u200b{literal[1:]} mean?"
         ]
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
@@ -3870,7 +3920,7 @@ async def test_preflight_text_only_image_support(model_type, vision_config, with
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("media", ["images", "audio"])
-@pytest.mark.parametrize("model_type", ["flint", "minicpm5_moe"])
+@pytest.mark.parametrize("model_type", ["flint", "kolibri1", "minicpm5_moe"])
 def test_text_only_model_rejects_media_input(media, model_type):
     engine = _make_loaded_engine(model_type=model_type)
 

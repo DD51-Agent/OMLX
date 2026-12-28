@@ -19,6 +19,7 @@ import gc
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -80,8 +81,10 @@ from .model_discovery import (
     format_size,
     is_realtime_stt_model,
 )
+from .custom_kernels.nax import is_nax_available
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
+    InitialSettingsResult,
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
@@ -101,6 +104,7 @@ from .patches.inkling2.dspark import (
     load_inkling2_dspark_drafter,
 )
 from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
+from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
 from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
@@ -349,6 +353,19 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         generator.completion_batch_size = max(value, generator.prefill_batch_size)
     except Exception:
         logger.warning("Live decode cap update failed", exc_info=True)
+
+
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            pending += (current.__cause__, current.__context__)
 
 
 @dataclass
@@ -622,6 +639,18 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        if (
+            entry.config_model_type != "mistral_large5"
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+            or not is_nax_available()
+        ):
+            return 0
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -685,6 +714,15 @@ class EnginePool:
             and getattr(runtime_settings, "skip_vision_encoder", False)
         ):
             base = min(base, entry.text_only_size)
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
+                )
+            base -= saved
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1717,11 +1755,10 @@ class EnginePool:
         for model_id, info in discovered.items():
             existing = self._entries.get(model_id)
             if existing is not None and (
-                existing.engine is not None or existing.is_loading
+                existing.engine is not None
+                or existing.is_loading
+                or model_id in self._unloading_models
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
                 existing.profile_load_failures.clear()
             else:
@@ -1752,7 +1789,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded nor loading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
@@ -1761,6 +1797,7 @@ class EnginePool:
             and self._entries[mid].source_type != "cluster"
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
+            and mid not in self._unloading_models
         ]
         for mid in stale:
             del self._entries[mid]
@@ -1802,12 +1839,14 @@ class EnginePool:
 
     def apply_settings_overrides(
         self, settings_manager: ModelSettingsManager
-    ) -> None:
+    ) -> InitialSettingsResult:
         """Apply persisted settings to discovered entries.
 
         Applies model_type_override, then saves the recommended sampling
         settings of generation models that have no saved settings yet. A
         new checkpoint with Lightning MTP weights also starts with MTP on.
+        Returns the initial-settings result, including any models whose
+        settings could not be saved.
         """
         for model_id, entry in self._entries.items():
             settings = settings_manager.get_settings(model_id)
@@ -1830,13 +1869,16 @@ class EnginePool:
                 values["mtp_enabled"] = True
             if values:
                 initial[model_id] = values
-        try:
-            added = settings_manager.add_initial_settings(initial)
-        except OSError as e:
-            logger.warning(f"Could not save initial model settings: {e}")
-            return
-        for model_id in added:
+        result = settings_manager.add_initial_settings(initial)
+        for model_id in result.added:
             logger.info(f"Applied initial settings for {model_id}: {initial[model_id]}")
+        if result.pending:
+            logger.warning(
+                "Could not save initial model settings for %s: %s",
+                ", ".join(result.pending),
+                result.error,
+            )
+        return result
 
     @classmethod
     def _starts_with_lightning_mtp(cls, entry: EngineEntry) -> bool:
@@ -2662,6 +2704,7 @@ class EnginePool:
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
+                exact_cached_states=integrations.splash_exact_cached_states,
                 lora_adapter=lora_adapter,
             ),
         )
@@ -3213,6 +3256,9 @@ class EnginePool:
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
             self._uses_transformers(entry, load_settings, entry.engine_type)
+            await asyncio.to_thread(
+                self._mistral5_compaction_saving, entry, load_settings
+            )
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -4741,7 +4787,7 @@ class EnginePool:
                         f"{version}; turning off Use latest transformers in Settings "
                         "> Integrations and restarting the server may fix this"
                     ) from start_error
-                if hy4_engram_on_ssd or transformers:
+                if hy4_engram_on_ssd or transformers or deployment is not None:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
@@ -4755,6 +4801,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4791,6 +4839,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(

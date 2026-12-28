@@ -989,6 +989,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
         hot_cache_write_back: bool = True,
+        cache_token_start: int | None = None,
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
@@ -1015,6 +1016,8 @@ class BlockAwarePrefixCache(CacheManager):
                 ArraysCache state instead of placeholders in hybrid models.
             hot_cache_write_back: When False, SSD-backed hot cache is bypassed
                 for newly stored dirty blocks.
+            cache_token_start: Token held by the first row of ``cache_data``.
+                If None, it is inferred from the length of ``cache_data``.
             _store_exact_terminal: Internal exact-prefix mode that persists the
                 trailing partial block and isolates the terminal hash from
                 ordinary prefix matching.
@@ -1110,6 +1113,15 @@ class BlockAwarePrefixCache(CacheManager):
 
         # Determine tokens we need to cache (not already in block_table)
         existing_tokens = block_table.num_tokens
+        if cache_token_start is not None and cache_token_start > existing_tokens:
+            logger.warning(
+                "Skipping cache store for %s: its KV starts at token %d but only "
+                "%d tokens are still stored",
+                request_id,
+                cache_token_start,
+                existing_tokens,
+            )
+            return block_table
         new_tokens = tokens[existing_tokens:]
 
         if not new_tokens:
@@ -1357,6 +1369,7 @@ class BlockAwarePrefixCache(CacheManager):
                             block_tokens,
                             extra_keys=block_extra_keys,
                             model_name=self.paged_cache.model_name,
+                            cache_revision=self.paged_cache.cache_revision,
                         ),
                     )
                 if existing_block:
@@ -1467,6 +1480,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=block_extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
 
             # Split-GDN exact-prefix blocks use a separate hash domain and are
@@ -1493,22 +1507,11 @@ class BlockAwarePrefixCache(CacheManager):
             if is_tensor_data and HAS_MLX and self.paged_ssd_cache is not None:
                 cache_seq_len = self._get_cache_seq_len(cache_data)
 
-                # Determine whether extracted cache_data uses:
-                # - global indices (full sequence cache, includes reused prefix), or
-                # - relative indices (only newly processed suffix).
-                #
-                # BatchGenerator.extract_cache() currently returns full-sequence cache.
-                # When existing_tokens > 0, slicing with relative indices would save
-                # wrong KV ranges for new blocks and corrupt future cache hits.
-                cache_uses_global_indices = existing_tokens > 0 and cache_seq_len >= (
-                    existing_tokens + 1
-                )
-                if cache_uses_global_indices:
-                    cache_start = global_start
-                    cache_end = global_end
-                else:
-                    cache_start = start_idx
-                    cache_end = end_idx
+                if cache_token_start is None:
+                    holds_prefix = cache_seq_len > existing_tokens
+                    cache_token_start = 0 if holds_prefix else existing_tokens
+                cache_start = global_start - cache_token_start
+                cache_end = global_end - cache_token_start
 
                 # Look up boundary snapshot BEFORE the continuity check.
                 # Snapshots are self-contained — they carry the full cache
@@ -1923,6 +1926,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=block_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             block_hashes_and_token_counts.append((block_hash, len(block_tokens)))
             parent_hash = block_hash
@@ -3200,6 +3204,45 @@ class BlockAwarePrefixCache(CacheManager):
 
         return None  # No valid fallback -- fall through to existing rejection
 
+    def _load_final_windows(
+        self,
+        all_block_data: list[list[Any]],
+        block_table: BlockTable,
+        layer_cache_types: list[str],
+        promote_to_hot_cache: bool,
+    ) -> None:
+        stateful = [
+            i
+            for i, kind in enumerate(layer_cache_types)
+            if not CacheTypeRegistry.get_handler_by_class_name(
+                kind
+            ).supports_block_slicing
+        ]
+        rotating = [
+            i
+            for i in stateful
+            if CacheTypeRegistry.is_rotating_family(layer_cache_types[i])
+        ]
+        for idx in range(len(all_block_data) - 1, -1, -1):
+            block_data = all_block_data[idx]
+            if any(self._is_placeholder_state(block_data[i]) for i in stateful):
+                continue
+            if all(block_data[i][0] is not None for i in rotating):
+                return
+            block = self.paged_cache.allocated_blocks[block_table.block_ids[idx]]
+            loaded, _ = self.paged_ssd_cache.load_block_with_metadata(
+                block.block_hash, promote_to_hot_cache=promote_to_hot_cache
+            )
+            if loaded is not None:
+                all_block_data[idx] = list(loaded)
+                return
+            self.paged_cache.cached_block_hash_to_block.pop(
+                block.block_hash, block.block_id
+            )
+            self.paged_cache._notify_hash_dropped(block.block_hash)
+            for i in rotating:
+                block_data[i] = (mx.zeros((1,)), mx.zeros((1,)))
+
     def _clone_tensor(self, tensor: Any) -> Any:
         """Clone a tensor slice to avoid holding the full backing buffer."""
         try:
@@ -3477,6 +3520,7 @@ class BlockAwarePrefixCache(CacheManager):
                 flush_bytes > 0 and block_table.num_tokens >= _RESTORE_BOUND_MIN_TOKENS
             )
             snapshot_drop_state: dict[str, Any] = {}
+            last_idx = len(block_table.block_ids) - 1
 
             for idx, block_id in enumerate(block_table.block_ids):
                 block = self.paged_cache.allocated_blocks.get(block_id)
@@ -3500,6 +3544,7 @@ class BlockAwarePrefixCache(CacheManager):
                     self.paged_ssd_cache.load_block_with_metadata(
                         block.block_hash,
                         promote_to_hot_cache=promote_to_hot_cache,
+                        skip_rotating=idx < last_idx,
                     )
                 )
                 if block_data is None:
@@ -3923,6 +3968,12 @@ class BlockAwarePrefixCache(CacheManager):
             # real state. This recovers intermediate blocks from multi-turn
             # conversations instead of rejecting the entire cache.
             if all_block_data and layer_cache_types:
+                self._load_final_windows(
+                    all_block_data,
+                    block_table,
+                    layer_cache_types,
+                    promote_to_hot_cache,
+                )
                 trunc_idx = self._find_walk_back_truncation_point(
                     all_block_data, layer_cache_types
                 )
@@ -5544,6 +5595,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             prefix_len += len(block_tokens)
             num_blocks += 1
@@ -5589,6 +5641,7 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     extra_keys=extra_keys,
                     model_name=self.paged_cache.model_name,
+                    cache_revision=self.paged_cache.cache_revision,
                 )
                 block.block_hash = block_hash
 
@@ -5650,6 +5703,7 @@ class BlockAwarePrefixCache(CacheManager):
                 tokens[start : min(start + self.block_size, boundary_tokens)],
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
         return parent_hash
 

@@ -297,6 +297,24 @@ class TestEmbeddingUtils:
         result = normalize_input(["Hello", "World"])
         assert result == ["Hello", "World"]
 
+    def test_openrouter_multimodal_batch(self):
+        image = {"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}}
+        video = {
+            "type": "input_video",
+            "input_video": {"data": VIDEO_DATA_URI, "format": "mp4"},
+        }
+        request = EmbeddingRequest(
+            model="test-model",
+            input=[
+                {"content": [{"type": "text", "text": "a diagram"}, image]},
+                {"content": [video]},
+            ],
+        )
+        assert normalize_input(request.input) == [
+            {"text": "a diagram", "image": IMAGE_DATA_URI},
+            {"video": VIDEO_DATA_URI},
+        ]
+
     def test_normalize_input_image_content_parts(self):
         """OpenAI image_url content parts fold into one structured item."""
         parts = [
@@ -590,6 +608,35 @@ class TestEmbeddingCompileFallback:
 
         assert len(result.embeddings) == 1
         assert result.embeddings[0] == pytest.approx([0.1, 0.2, 0.3], abs=1e-5)
+
+    def test_only_one_short_row_runs_compiled(self, monkeypatch):
+        forwards = []
+
+        def forward(input_ids, attention_mask):
+            forwards.append(input_ids.shape)
+            return SimpleNamespace(text_embeds=input_ids.astype(mx.float32))
+
+        def prepare(processor, images, texts, *args):
+            shape = (len(texts), len(texts[0]))
+            return {
+                "input_ids": mx.zeros(shape, dtype=mx.int32),
+                "attention_mask": mx.ones(shape, dtype=mx.int32),
+            }
+
+        monkeypatch.setattr("omlx.models.base_model.MAX_COMPILED_TOKENS", 2)
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model.model = forward
+        model.processor = SimpleNamespace()
+        model._is_compiled = model._try_compile()
+
+        with patch("mlx_embeddings.utils.prepare_inputs", side_effect=prepare):
+            for texts in (["aa"], ["aaa"], ["a", "a"]) * 2:
+                model.embed(texts)
+
+        assert forwards.count((1, 2)) == 1
+        assert forwards.count((1, 3)) == 2
+        assert forwards.count((2, 1)) == 2
 
     def test_is_compiled_false_uses_eager_path(self):
         """Test that embed() uses eager path when _is_compiled is False."""

@@ -29,6 +29,7 @@ from transformers.utils.chat_template_utils import render_jinja_template
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .settings import create_model_dir
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ VLM_MODEL_TYPES = {
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "kolibri1",
     "minicpm5_moe",
     "flint",
     # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
@@ -480,7 +482,7 @@ class DiscoveredModel:
     reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
     model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
     source_type: str = "local"  # "local" or "hf_cache"
-    source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
+    source_repo_id: str | None = None
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
@@ -1518,11 +1520,10 @@ def model_directory_access_error(path: Path) -> str | None:
 def model_directory_write_error(path: Path, *, create: bool = False) -> str | None:
     """Return a user-facing error if a model directory cannot be written."""
     try:
-        if not path.exists():
-            if create:
-                path.mkdir(parents=True, exist_ok=True)
-            else:
-                return f"Model directory does not exist: {path}"
+        if create:
+            create_model_dir(path)
+        elif not path.exists():
+            return f"Model directory does not exist: {path}"
         if not path.is_dir():
             return f"Model directory is not a directory: {path}"
     except OSError as e:
@@ -2243,13 +2244,23 @@ def discover_models(
                 if _is_adapter_dir(child):
                     has_children = True
                     _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
+                elif _register_gguf_folder(
+                    models,
+                    child,
+                    gguf_root,
+                    source_repo_id=f"{subdir.name}/{child.name}",
+                ):
                     has_children = True
                 elif _skip_splash_package(child):
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
-                    _register_model(models, child, child.name)
+                    _register_model(
+                        models,
+                        child,
+                        child.name,
+                        source_repo_id=f"{subdir.name}/{child.name}",
+                    )
 
             if not has_children:
                 logger.debug(

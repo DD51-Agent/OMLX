@@ -1423,7 +1423,7 @@ final class ModelSettingsScreenVM {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "muse_glimmer" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "muse_glimmer" || type == "mistral_large5" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
@@ -1988,7 +1988,11 @@ final class ModelSettingsScreenVM {
                 putString(ProfileSettingsKey.vlmMtpDraftModel, vlmMtpDraftModel)
                 putInt(ProfileSettingsKey.vlmMtpDraftBlockSize, vlmMtpDraftBlockSize)
             }
-            putString(ProfileSettingsKey.loraAdapter, loraAdapter)
+            if loraAdapter.isEmpty {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(NSNull())
+            } else {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(loraAdapter)
+            }
         }
 
         return out
