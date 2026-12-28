@@ -141,13 +141,9 @@ def _inspect(path, signature):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "minicpm5_moe":
-            # 自动探测专家布局：打包 switch_mlp（带/无 language_model 前缀）
-            # 或原生 experts（oQ4e 无前缀未打包）
+            # 探测专家布局：无前缀 switch_mlp（官方 MLX 版）或原生 experts（oQ4e/native 未打包）
             parent = f"model.layers.{layer}.mlp"
-            if store.has(f"language_model.{parent}.switch_mlp.gate_proj.weight"):
-                parent = f"language_model.{parent}"
-                prefix = parent + ".switch_mlp"
-            elif store.has(f"{parent}.switch_mlp.gate_proj.weight"):
+            if store.has(f"{parent}.switch_mlp.gate_proj.weight"):
                 prefix = parent + ".switch_mlp"
             else:
                 prefix = parent + ".experts"
